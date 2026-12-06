@@ -1,0 +1,639 @@
+import { FIXTURE_TYPES, MOUNTS, DEFAULT_RIG, COLORS, colorById, POSITIONS, EFFECTS, RATES, PHASES, SECTION_TYPES, TYPE_COLORS } from './library.js';
+import { buildFixtures, compile, stateAt, ensureLook, emptyGroupLook, positionsFor, isMover, posDir, fixedDir, cueIndexAt, guessEnd } from './engine.js';
+import { PALETTES, autoPalette, suggestAll, suggestSection, checkRules } from './design.js';
+import { pluginFiles, cueSheetCSV, buildMA3 } from './export.js';
+import { Stage3D } from './stage3d.js';
+import { Timeline } from './timeline.js';
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const mmss = (t, d = 1) => `${Math.floor(t / 60)}:${(t % 60).toFixed(d).padStart(d ? 3 + d : 2, '0')}`;
+const clone = o => JSON.parse(JSON.stringify(o));
+const uid = () => Math.random().toString(36).slice(2, 8);
+
+const S = { project: null, sel: -1, compiled: null, fixtures: [], rules: [], clip: null, undo: [], playing: false, t: 0, audioReady: false };
+
+// ---------- 3D 與時間軸 ----------
+const stage = new Stage3D($('#stage'));
+const tl = new Timeline($('#tl'), $('#tlScroll'), {
+  selected: () => S.sel,
+  select: i => selectSection(i, true),
+  seek: t => seek(t),
+  changed: () => { snapshot(); relabelBars(); commit(); },
+});
+const audio = $('#audio');
+window.__cs = { S, stage, tl };
+
+// ---------- 小工具 ----------
+function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._h); toast._h = setTimeout(() => t.classList.remove('show'), ms); }
+function download(name, data, type = 'application/octet-stream') {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+function progress(p, text) { const el = $('#progress'); if (p == null) { el.hidden = true; return; } el.hidden = false; $('#progBar').style.width = (p * 100).toFixed(0) + '%'; $('#progText').textContent = text || ''; }
+
+// ---------- 儲存 ----------
+const LS = 'ma3cue.project.v1';
+function save() { try { localStorage.setItem(LS, JSON.stringify(S.project)); } catch (e) { /* 容量不足就略過 */ } }
+function idb() { return new Promise((res, rej) => { const r = indexedDB.open('ma3cue', 1); r.onupgradeneeded = () => r.result.createObjectStore('audio'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+async function saveAudio(blob, name) { try { const db = await idb(); db.transaction('audio', 'readwrite').objectStore('audio').put({ blob, name }, 'last'); } catch (e) {} }
+async function loadAudioBlob() { try { const db = await idb(); return await new Promise(r => { const q = db.transaction('audio').objectStore('audio').get('last'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); }); } catch (e) { return null; } }
+
+// ---------- 復原 ----------
+function snapshot() {
+  if (!S.project) return;
+  const { song, ...rest } = S.project;
+  S.undo.push(JSON.stringify({ ...rest, song: { bpm: song.bpm, beats: song.beats, bars: song.bars, meter: song.meter } }));
+  if (S.undo.length > 60) S.undo.shift();
+}
+function undo() {
+  const s = S.undo.pop(); if (!s) return toast('沒有可以復原的動作');
+  const o = JSON.parse(s); const song = { ...S.project.song, ...o.song };
+  S.project = { ...o, song }; S.sel = Math.min(S.sel, S.project.sections.length - 1); commit(true); toast('已復原');
+}
+
+// ---------- 編譯／重繪 ----------
+let rulesTimer;
+function commit(full = false) {
+  const p = S.project; if (!p) return;
+  p.sections.forEach(s => ensureLook(s, p.rig));
+  S.fixtures = buildFixtures(p.rig);
+  if (full) stage.setFixtures(S.fixtures);
+  S.compiled = compile(p);
+  tl.setProject(p); tl.setCues(S.compiled.cues);
+  renderSections(); if (full) { renderAnalysis(); renderPalettes(); }
+  renderInspector();
+  save();
+  clearTimeout(rulesTimer); rulesTimer = setTimeout(runRules, 250);
+}
+function runRules() {
+  if (!S.project) return;
+  S.rules = checkRules(S.project, S.compiled);
+  const e = S.rules.filter(r => r.level === 'error').length, w = S.rules.filter(r => r.level === 'warn').length;
+  const b = $('#ruleBadge'); b.textContent = e ? e : w ? w : '✓'; b.className = 'badge ' + (e ? 'err' : w ? 'warn' : 'ok');
+}
+
+// ---------- 載入音訊 ----------
+const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+function analyzeMono(mono, sr) {
+  return new Promise((res, rej) => {
+    worker.onmessage = e => { const m = e.data; if (m.type === 'progress') progress(0.2 + 0.8 * m.p, m.text); else if (m.type === 'done') res(m.result); else if (m.type === 'error') rej(new Error(m.error)); };
+    worker.postMessage({ type: 'analyze', x: mono, sr }, [mono.buffer]);
+  });
+}
+async function toMono22k(buf) {
+  const sr = 22050, len = Math.ceil(buf.duration * sr);
+  const oc = new OfflineAudioContext(1, len, sr); const src = oc.createBufferSource(); src.buffer = buf; src.connect(oc.destination); src.start();
+  const r = await oc.startRendering(); return r.getChannelData(0).slice();
+}
+async function loadSong(blob, name) {
+  try {
+    progress(0.03, '讀取音訊…');
+    const ab = await blob.arrayBuffer();
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = await ac.decodeAudioData(ab.slice(0)); ac.close?.();
+    progress(0.12, '轉換取樣率…');
+    const mono = await toMono22k(buf);
+    const res = await analyzeMono(mono, 22050);
+    setAudio(blob); saveAudio(blob, name);
+    if (S.project?.song?.duration && !S.hadAudio && Math.abs(S.project.song.duration - res.duration) < 1.5) {
+      S.hadAudio = true; progress(null); toast('已接上音檔，燈光設定保留不變'); return;
+    }
+    newProject(res, name);
+    progress(null);
+    toast('分析完成，已依段落自動配好「草稿燈光」，請逐段調整', 4200);
+  } catch (e) {
+    console.error(e); progress(null);
+    toast('無法讀取這個音訊檔：' + (e.message || e), 5000);
+  }
+}
+function setAudio(blob) {
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.src = URL.createObjectURL(blob); S.audioReady = true; S.hadAudio = true;
+}
+function newProject(res, name) {
+  const old = S.project;
+  const p = {
+    v: 1,
+    song: { name: name.replace(/\.[^.]+$/, ''), duration: res.duration, bpm: res.bpm, bpmAlts: res.bpmAlts, tempoConf: res.tempoConf, meter: res.meter, key: res.key, genre: res.genre, feel: res.feel,
+      beats: res.beats, bars: res.bars, downbeats: res.downbeats, energy: res.energy, energyStep: res.energyStep, peaks: res.peaks, peakStep: res.peakStep },
+    rig: old?.rig || clone(DEFAULT_RIG), mapping: old?.mapping || { colors: {}, positions: {}, effects: {} }, stage: old?.stage || { ledWall: true },
+    palette: null,
+    sections: res.sections.map(s => ({ id: uid(), start: s.start, end: s.end, bars: s.bars, label: s.label, type: s.type, energy: s.energy })),
+    export: { seq: old?.export?.seq || 101, name: name.replace(/\.[^.]+$/, '').slice(0, 40), trig: 'time', replace: true },
+  };
+  p.palette = autoPalette(p.song);
+  if (p.sections.length) p.sections[0].start = 0;
+  p.sections.forEach(s => ensureLook(s, p.rig));
+  suggestAll(p);
+  S.project = p; S.undo = []; S.sel = 0; S.t = 0; audio.currentTime = 0;
+  $('#drop').classList.add('hide');
+  enableUI(); commit(true); seek(0);
+}
+function enableUI() { ['#btnAuto', '#btnRules', '#btnExport'].forEach(s => $(s).disabled = !S.project); $('#timeDur').textContent = '/ ' + mmss(S.project?.song?.duration || 0, 0); $('#songName').textContent = S.project ? `${S.project.song.name}　·　${mmss(S.project.song.duration, 0)}` : '尚未載入歌曲'; }
+
+// ---------- 示範歌曲（程式合成，無版權問題） ----------
+async function makeDemo() {
+  const bpm = 124, beat = 60 / bpm, sr = 44100;
+  const plan = [['intro', 4], ['verse', 8], ['pre', 4], ['chorus', 8], ['verse', 8], ['pre', 4], ['chorus', 8], ['bridge', 8], ['chorus', 8], ['outro', 4]];
+  const bars = plan.reduce((a, [, n]) => a + n, 0), dur = bars * 4 * beat + 3;
+  const oc = new OfflineAudioContext(2, Math.ceil(dur * sr), sr);
+  const master = oc.createGain(); master.gain.value = 0.55; master.connect(oc.destination);
+  const noise = oc.createBuffer(1, sr, sr); const nd = noise.getChannelData(0); for (let i = 0; i < sr; i++) nd[i] = Math.random() * 2 - 1;
+  const chords = [[48, 52, 55], [43, 47, 50], [45, 48, 52], [41, 45, 48]]; // C G Am F
+  const f = m => 440 * Math.pow(2, (m - 69) / 12);
+  const env = (g, t, a, peak, d) => { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + d); };
+  const kick = (t, v = 1) => { const o = oc.createOscillator(), g = oc.createGain(); o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.12); env(g, t, 0.003, 0.9 * v, 0.28); o.connect(g).connect(master); o.start(t); o.stop(t + 0.35); };
+  const nz = (t, type, freq, peak, d) => { const s = oc.createBufferSource(); s.buffer = noise; const fl = oc.createBiquadFilter(); fl.type = type; fl.frequency.value = freq; const g = oc.createGain(); env(g, t, 0.002, peak, d); s.connect(fl).connect(g).connect(master); s.start(t, Math.random() * 0.5); s.stop(t + d + 0.05); };
+  const snare = (t, v = 1) => { nz(t, 'bandpass', 1800, 0.5 * v, 0.18); const o = oc.createOscillator(), g = oc.createGain(); o.frequency.value = 190; env(g, t, 0.002, 0.25 * v, 0.1); o.connect(g).connect(master); o.start(t); o.stop(t + 0.15); };
+  const hat = (t, v = 1) => nz(t, 'highpass', 8000, 0.12 * v, 0.05);
+  const crash = t => nz(t, 'highpass', 5000, 0.35, 1.8);
+  const pad = (t, notes, d, v) => notes.forEach(m => [0, 7].forEach(det => { const o = oc.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f(m + 12); o.detune.value = det; const fl = oc.createBiquadFilter(); fl.type = 'lowpass'; fl.frequency.value = 900 + v * 1800; const g = oc.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.035 * v, t + 0.25); g.gain.setValueAtTime(0.035 * v, t + d - 0.2); g.gain.linearRampToValueAtTime(0.0001, t + d); o.connect(fl).connect(g).connect(master); o.start(t); o.stop(t + d + 0.05); }));
+  const bass = (t, m, d, v = 1) => { const o = oc.createOscillator(); o.type = 'triangle'; o.frequency.value = f(m - 12); const g = oc.createGain(); env(g, t, 0.01, 0.38 * v, d); o.connect(g).connect(master); o.start(t); o.stop(t + d + 0.05); };
+  let bar = 0;
+  for (const [part, n] of plan) {
+    for (let b = 0; b < n; b++, bar++) {
+      const t0 = 0.5 + bar * 4 * beat, ch = chords[bar % 4], last = b === n - 1;
+      const v = { intro: 0.45, verse: 0.6, pre: 0.75, chorus: 1, bridge: 0.5, outro: 0.4 }[part];
+      pad(t0, ch, 4 * beat, v);
+      if (part === 'chorus' && b === 0) crash(t0);
+      for (let k = 0; k < 4; k++) {
+        const t = t0 + k * beat;
+        if (part === 'intro' || part === 'outro') { if (k % 2 === 0) hat(t, 0.6); continue; }
+        if (part === 'bridge') { if (k === 0) kick(t, 0.8); if (k === 2) snare(t, 0.5); bass(t, ch[0], beat * 0.9, 0.6); continue; }
+        if (part === 'chorus') kick(t); else if (k === 0 || k === 2) kick(t, 0.85);
+        if (k === 1 || k === 3) snare(t, part === 'chorus' ? 1 : 0.75);
+        hat(t + beat / 2, part === 'chorus' ? 1 : 0.7); if (part !== 'verse') hat(t, 0.6);
+        bass(t, ch[0], beat * 0.45, v); bass(t + beat / 2, ch[0], beat * 0.4, v * 0.8);
+        if (part === 'pre' && last) { snare(t + beat / 4, 0.6); snare(t + beat * 3 / 4, 0.8); }
+      }
+    }
+  }
+  const buf = await oc.startRendering();
+  return wavBlob(buf);
+}
+function wavBlob(buf) {
+  const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate, out = new DataView(new ArrayBuffer(44 + len * ch * 2));
+  const w = (o, s) => [...s].forEach((c, i) => out.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); out.setUint32(4, 36 + len * ch * 2, true); w(8, 'WAVEfmt '); out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, ch, true);
+  out.setUint32(24, sr, true); out.setUint32(28, sr * ch * 2, true); out.setUint16(32, ch * 2, true); out.setUint16(34, 16, true); w(36, 'data'); out.setUint32(40, len * ch * 2, true);
+  const data = [...Array(ch)].map((_, c) => buf.getChannelData(c)); let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) { const v = Math.max(-1, Math.min(1, data[c][i])); out.setInt16(o, v * 32767, true); o += 2; }
+  return new Blob([out], { type: 'audio/wav' });
+}
+async function loadDemo() { progress(0.02, '合成示範歌曲…'); const b = await makeDemo(); await loadSong(b, '示範歌曲（124 BPM 合成）.wav'); }
+
+// ---------- 左欄：分析 ----------
+function renderAnalysis() {
+  const p = S.project, s = p.song, g = s.genre || { top: [], rhythm: [] };
+  const alts = [...new Set([+(s.bpm * 2).toFixed(1), +(s.bpm / 2).toFixed(1), ...(s.bpmAlts || [])])].filter(v => Math.abs(v - s.bpm) > 1 && v >= 40 && v <= 240).slice(0, 4);
+  $('#analysisCard').innerHTML = `<h3>歌曲分析 <small>可手動修正</small></h3>
+  <div class="stats">
+    <div class="stat"><div class="k">速度 BPM</div><div class="v">${s.bpm.toFixed(1)}</div>
+      <div class="bpmfix">${alts.map(v => `<button data-bpm="${v}" title="改成 ${v} BPM">${v}</button>`).join('')}</div></div>
+    <div class="stat"><div class="k">拍號</div><div class="v"><select id="meterSel" style="font:600 15px var(--mono);padding:1px 4px">${[3, 4].map(m => `<option value="${m}" ${m === s.meter ? 'selected' : ''}>${m}/4</option>`).join('')}</select></div></div>
+    <div class="stat"><div class="k">調性</div><div class="v zh">${esc(s.key?.name || '—')}</div></div>
+    <div class="stat"><div class="k">情緒</div><div class="v zh">${esc(g.mood || '—')}</div></div>
+    <div class="stat wide"><div class="k">節奏類型</div><div class="tags">${(g.rhythm || []).map(r => `<span class="tag">${esc(r)}</span>`).join('')}</div></div>
+    <div class="stat wide"><div class="k">曲風推估</div><div class="genre">${(g.top || []).map(x => `<div class="g"><span>${esc(x.name)}<i style="width:${x.p}%"></i></span><b style="font:11px var(--mono);color:var(--dim)">${x.p}%</b></div>`).join('')}</div></div>
+  </div>`;
+}
+$('#analysisCard').addEventListener('click', e => {
+  const b = e.target.closest('[data-bpm]'); if (!b) return;
+  snapshot(); retime(+b.dataset.bpm); commit(true); toast(`速度改成 ${b.dataset.bpm} BPM（拍點已重算）`);
+});
+$('#analysisCard').addEventListener('change', e => { if (e.target.id === 'meterSel') { snapshot(); S.project.song.meter = +e.target.value; rebar(); commit(true); } });
+function retime(newBpm) {
+  const s = S.project.song, r = newBpm / s.bpm;
+  let beats = s.beats;
+  if (r > 1.6) { const nb = []; for (let i = 0; i < beats.length; i++) { nb.push(beats[i]); if (i + 1 < beats.length) nb.push((beats[i] + beats[i + 1]) / 2); } beats = nb; }
+  else if (r < 0.65) beats = beats.filter((_, i) => i % 2 === 0);
+  else { const t0 = beats[0], per = 60 / newBpm; beats = []; for (let t = t0; t < s.duration; t += per) beats.push(+t.toFixed(3)); }
+  s.beats = beats; s.bpm = newBpm; rebar();
+}
+function rebar() {
+  const s = S.project.song, first = s.bars?.[0] ?? s.beats[0];
+  let ph = s.beats.findIndex(b => Math.abs(b - first) < 0.08); if (ph < 0) ph = 0;
+  s.bars = s.beats.filter((_, i) => ((i - ph) % s.meter + s.meter) % s.meter === 0);
+  relabelBars();
+}
+function relabelBars() { const s = S.project.song; S.project.sections.forEach(sec => { sec.bars = s.bars.filter(b => b >= sec.start - 0.05 && b < sec.end - 0.05).length; }); }
+
+function renderPalettes() {
+  $('#paletteCard').hidden = false;
+  $('#palettes').innerHTML = PALETTES.map(p => `<div class="pal ${p.id === S.project.palette ? 'on' : ''}" data-pal="${p.id}"><span class="sw">${[p.p, p.s, p.a].map(c => `<i style="background:${colorById(c).hex}"></i>`).join('')}</span>${p.name}</div>`).join('');
+}
+$('#palettes').addEventListener('click', e => {
+  const el = e.target.closest('[data-pal]'); if (!el) return;
+  S.project.palette = el.dataset.pal; renderPalettes(); save();
+  toast('已選色彩方案。按「✨ 自動配燈」才會套用到各段落');
+});
+
+// ---------- 左欄：段落列表 ----------
+function renderSections() {
+  const p = S.project; $('#sectionsCard').hidden = false; $('#secCount').textContent = `${p.sections.length} 段`;
+  const now = p.sections.findIndex(s => S.t >= s.start && S.t < s.end);
+  $('#secList').innerHTML = p.sections.map((s, i) => `<li data-i="${i}" class="${i === S.sel ? 'sel' : ''}">
+    <span class="c" style="background:${TYPE_COLORS[s.type] || '#777'}"></span>
+    <span><div class="n">${esc(s.label)}${i === now ? '<span class="live"></span>' : ''}</div><div class="t">${mmss(s.start)} · ${s.bars ?? '?'} 小節</div></span>
+    <span class="e" title="能量"><i style="width:${Math.round((s.energy ?? 0.5) * 100)}%"></i></span></li>`).join('');
+}
+$('#secList').addEventListener('click', e => { const li = e.target.closest('li'); if (li) selectSection(+li.dataset.i, true); });
+function selectSection(i, seekTo) {
+  S.sel = i; renderSections(); renderInspector(); tl.draw();
+  const s = S.project.sections[i];
+  if (seekTo && !S.playing && s) { const beat = 60 / S.project.song.bpm; seek(Math.min(s.end - 0.05, s.start + (s.trans?.fadeBeats ?? 2) * beat + 0.3)); tl.setTime(S.t, true); }
+}
+
+// ---------- 右欄：段落燈光檢視器 ----------
+function posSVG(key, g) {
+  const m = MOUNTS[g?.mount] || MOUNTS.back, hang = m.hang, n = 5;
+  const P = (x, y, z) => [40 + x * 3.6 + z * 0.9, 41 - y * 4.2 + z * 0.9];
+  let lines = '';
+  for (let i = 0; i < n; i++) {
+    const fx = { x: -4 + 2 * i, y: hang ? 7.2 : 0.4, z: hang ? m.z * 0.3 : -2, i, n, hang, type: g?.type || 'spot' };
+    const d = posDir(key, fx); let L = 8; if (d[1] < -0.01) L = Math.min(L, fx.y / -d[1]);
+    const [x1, y1] = P(fx.x, fx.y, fx.z), [x2, y2] = P(fx.x + d[0] * L, fx.y + d[1] * L, fx.z + d[2] * L);
+    lines += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="url(#bg)" stroke-width="2.2" stroke-linecap="round"/><circle cx="${x1}" cy="${y1}" r="1.8" fill="#fff"/>`;
+  }
+  return `<svg viewBox="0 0 80 46"><defs><linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="46"><stop offset="0" stop-color="#ffd27a"/><stop offset="1" stop-color="#ffb020" stop-opacity=".35"/></linearGradient></defs><rect x="2" y="40.5" width="76" height="1" fill="#3a4152"/>${lines}</svg>`;
+}
+const FXPATH = {
+  breath: 'M4 22 C 12 22, 12 6, 20 6 S 28 22, 36 22 S 44 6, 52 6', pulse: 'M4 22 L6 5 Q 10 21 18 22 L20 5 Q 24 21 32 22 L34 5 Q 38 21 46 22 L48 5 Q 52 21 56 22',
+  strobe: 'M4 22 V6 H9 V22 H18 V6 H23 V22 H32 V6 H37 V22 H46 V6 H51 V22 H56', circle: 'M30 4 A 10 10 0 1 1 29.9 4', panSway: 'M8 18 Q 30 4 52 18 Q 30 4 8 18', tiltSway: 'M30 4 Q 44 14 30 25 Q 44 14 30 4',
+};
+function fxSVG(type, L) {
+  if (type === 'none') return `<svg viewBox="0 0 60 28"><circle cx="30" cy="14" r="8" fill="none" stroke="#6b7180" stroke-width="2"/><line x1="24" y1="20" x2="36" y2="8" stroke="#6b7180" stroke-width="2"/></svg>`;
+  if (type === 'chase') return `<svg viewBox="0 0 60 28">${[0, 1, 2, 3, 4].map(i => `<circle cx="${8 + i * 11}" cy="14" r="4" fill="#ffb020"><animate attributeName="opacity" values="1;.15;.15;.15;.15;1" dur="1.2s" begin="${i * 0.24}s" repeatCount="indefinite"/></circle>`).join('')}</svg>`;
+  if (type === 'colorSwap') return `<svg viewBox="0 0 60 28"><rect x="8" y="6" width="22" height="16" rx="3" fill="${colorById(L?.color || 'red').hex}"><animate attributeName="opacity" values="1;.25;1" dur="1.4s" repeatCount="indefinite"/></rect><rect x="30" y="6" width="22" height="16" rx="3" fill="${colorById(L?.color2 || 'blue').hex}"><animate attributeName="opacity" values=".25;1;.25" dur="1.4s" repeatCount="indefinite"/></rect></svg>`;
+  if (type === 'rainbow') return `<svg viewBox="0 0 60 28"><defs><linearGradient id="rbw"><stop offset="0" stop-color="#ff1a1a"/><stop offset=".2" stop-color="#ffa020"/><stop offset=".4" stop-color="#22e05a"/><stop offset=".6" stop-color="#19e0ff"/><stop offset=".8" stop-color="#2257ff"/><stop offset="1" stop-color="#ff1fb4"/></linearGradient></defs><rect x="6" y="8" width="48" height="12" rx="3" fill="url(#rbw)"/></svg>`;
+  const d = FXPATH[type];
+  return `<svg viewBox="0 0 60 28"><path d="${d}" fill="none" stroke="#ffb020" stroke-width="1.8" stroke-linejoin="round"/><circle r="2.8" fill="#fff"><animateMotion dur="1.6s" repeatCount="indefinite" path="${d}"/></circle></svg>`;
+}
+function allowedFx(g) {
+  const T = FIXTURE_TYPES[g.type];
+  return Object.entries(EFFECTS).filter(([k, e]) => !e.kind || e.kind === 'dim' || (e.kind === 'pos' && T.mover) || (e.kind === 'color' && T.color)).map(([k]) => k);
+}
+function renderInspector() {
+  const el = $('#inspector'), p = S.project, s = p?.sections[S.sel];
+  if (!s) { el.innerHTML = '<div class="empty-hint pad">選一個段落（左邊清單或下方時間軸）來設定燈光。</div>'; return; }
+  const beat = 60 / p.song.bpm;
+  const sameType = p.sections.filter(x => x.type === s.type).length;
+  const head = `<div class="insp-head">
+    <div class="row"><input class="name" data-f="label" value="${esc(s.label)}"><select data-f="type">${SECTION_TYPES.map(t => `<option ${t === s.type ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="insp-meta"><span>${mmss(s.start)} – ${mmss(s.end)}</span><span>${s.bars ?? '?'} 小節</span><span>能量 <span class="ebar"><i style="width:${Math.round((s.energy ?? .5) * 100)}%"></i></span></span></div>
+    <div class="field"><span>淡入</span><span class="seg" data-f="fade">${[0, 0.5, 1, 2, 4, 8].map(v => `<button data-v="${v}" class="${s.trans.fadeBeats === v ? 'on' : ''}">${v === 0 ? '切' : v === 0.5 ? '½' : v}${v ? '' : ''}</button>`).join('')}</span><small>拍（≈${(s.trans.fadeBeats * beat).toFixed(1)} 秒）</small></div>
+    <div class="field"><span>換位置</span><span class="seg" data-f="posMode">${[['auto', '自動'], ['live', '亮著移動'], ['dark', '暗中換位']].map(([v, n]) => `<button data-v="${v}" class="${s.trans.posMode === v ? 'on' : ''}">${n}</button>`).join('')}</span></div>
+    <div class="field"><span>重點</span><label class="chk2"><input type="checkbox" data-f="hit" ${s.accent.hit ? 'checked' : ''}> 第一拍閃一下</label><label class="chk2"><input type="checkbox" data-f="build" ${s.accent.build ? 'checked' : ''}> 段尾頻閃堆疊</label></div>
+    <div class="tools">
+      <button class="btn sm" data-act="suggest">✨ 自動建議這段</button>
+      <button class="btn sm" data-act="copy">複製燈光</button>
+      <button class="btn sm" data-act="paste" ${S.clip ? '' : 'disabled'}>貼上</button>
+      <button class="btn sm" data-act="applyType" ${sameType > 1 ? '' : 'disabled'} title="把這段的燈光套到所有同類型段落">套用到全部「${esc(s.type)}」(${sameType})</button>
+      <button class="btn sm" data-act="allOff">全關</button>
+    </div></div>`;
+  const cards = p.rig.map(g => {
+    const L = s.look[g.id], T = FIXTURE_TYPES[g.type] || {};
+    const fxDef = EFFECTS[L.fx?.type || 'none'];
+    const dotCol = T.color ? colorById(L.color).hex : '#fff';
+    let body = '';
+    if (L.on) {
+      body += `<div class="dimrow"><span>亮度</span><input type="range" min="0" max="100" step="5" value="${L.dim}" data-g="${g.id}" data-f="dim"><b>${L.dim}%</b></div>`;
+      if (T.color) body += `<div><div class="lbl">顏色</div><div class="swatches">${COLORS.map(c => `<button title="${c.name}" style="background:${c.hex}" data-g="${g.id}" data-f="color" data-v="${c.id}" class="${L.color === c.id ? 'on' : ''}"></button>`).join('')}</div></div>`;
+      if (T.mover) {
+        const ok = positionsFor(g);
+        body += `<div><div class="lbl">位置</div><div class="tiles">${ok.map(k => `<div class="tile ${L.pos === k ? 'on' : ''}" data-g="${g.id}" data-f="pos" data-v="${k}" title="${POSITIONS[k].hint}">${posSVG(k, g)}${POSITIONS[k].name}</div>`).join('')}</div></div>`;
+        if (T.zoom) body += `<div class="dimrow"><span>Zoom</span><input type="range" min="0" max="100" step="5" value="${L.zoom}" data-g="${g.id}" data-f="zoom"><b>${L.zoom}</b></div>`;
+      }
+      body += `<div><div class="lbl">效果</div><div class="tiles">${allowedFx(g).map(k => `<div class="tile ${L.fx?.type === k ? 'on' : ''}" data-g="${g.id}" data-f="fx" data-v="${k}" title="${EFFECTS[k].hint || ''}">${fxSVG(k, L)}${EFFECTS[k].name}</div>`).join('')}</div></div>`;
+      if (fxDef?.kind) {
+        body += `<div class="fxparams">
+          <div class="field"><span>週期</span><span class="seg">${RATES.map(r => `<button data-g="${g.id}" data-f="rate" data-v="${r.id}" class="${L.fx.rate === r.id ? 'on' : ''}">${r.name}</button>`).join('')}</span></div>
+          <div class="field"><span>相位</span><span class="seg">${Object.entries(PHASES).map(([k, ph]) => `<button title="${ph.hint}" data-g="${g.id}" data-f="phase" data-v="${k}" class="${L.fx.phase === k ? 'on' : ''}">${ph.name}</button>`).join('')}</span></div>
+          ${['breath', 'circle', 'panSway', 'tiltSway'].includes(L.fx.type) ? `<div class="dimrow"><span>幅度</span><input type="range" min="10" max="100" step="5" value="${L.fx.size}" data-g="${g.id}" data-f="size"><b>${L.fx.size}</b></div>` : ''}
+          ${L.fx.type === 'colorSwap' ? `<div><div class="lbl">第二個顏色</div><div class="swatches">${COLORS.map(c => `<button title="${c.name}" style="background:${c.hex}" data-g="${g.id}" data-f="color2" data-v="${c.id}" class="${L.color2 === c.id ? 'on' : ''}"></button>`).join('')}</div></div>` : ''}
+          <small>≈ ${(p.song.bpm / L.fx.rate).toFixed(1)} 次／分（跟 BPM 同步）</small></div>`;
+      }
+    }
+    return `<div class="gcard ${L.on ? '' : 'off'}"><div class="ghead"><span class="dot" style="background:${L.on ? dotCol : '#333'};color:${L.on ? dotCol : 'transparent'}"></span>
+      <span class="gn">${esc(g.name)} <small>${T.icon || ''} ×${g.count} · G${g.ma ?? '?'}</small></span>
+      <button class="switch ${L.on ? 'on' : ''}" data-g="${g.id}" data-f="on" title="開／關"></button></div>${L.on ? `<div class="gbody">${body}</div>` : ''}</div>`;
+  }).join('');
+  el.innerHTML = head + `<div class="groups">${cards}</div>`;
+}
+const insp = $('#inspector');
+insp.addEventListener('click', e => {
+  const p = S.project, s = p?.sections[S.sel]; if (!s) return;
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  if (act) {
+    snapshot();
+    if (act === 'suggest') { suggestSection(p, s, S.sel); toast('已依段落類型與能量重新建議'); }
+    if (act === 'copy') { S.clip = clone({ look: s.look, trans: s.trans, accent: s.accent }); toast('已複製這段燈光'); renderInspector(); return; }
+    if (act === 'paste' && S.clip) { Object.assign(s, clone(S.clip)); toast('已貼上'); }
+    if (act === 'applyType') { let n = 0; p.sections.forEach(x => { if (x !== s && x.type === s.type) { x.look = clone(s.look); x.trans = clone(s.trans); x.accent = clone(s.accent); n++; } }); toast(`已套用到其他 ${n} 個「${s.type}」`); }
+    if (act === 'allOff') Object.values(s.look).forEach(L => L.on = false);
+    commit(); return;
+  }
+  const t = e.target.closest('[data-f]'); if (!t || t.tagName === 'INPUT' || t.tagName === 'SELECT') return;
+  const f = t.dataset.f, v = t.dataset.v, gid = t.dataset.g;
+  if (f === 'fade' || f === 'posMode') { const b = e.target.closest('button[data-v]'); if (!b) return; snapshot(); s.trans[f === 'fade' ? 'fadeBeats' : 'posMode'] = f === 'fade' ? +b.dataset.v : b.dataset.v; commit(); return; }
+  if (!gid) return;
+  const L = s.look[gid]; snapshot();
+  if (f === 'on') L.on = !L.on;
+  else if (f === 'color' || f === 'color2' || f === 'pos') L[f] = v;
+  else if (f === 'fx') { const def = EFFECTS[v]; L.fx = { ...L.fx, type: v, phase: def.defPhase || L.fx.phase || 'sync' }; if (v === 'colorSwap' && L.color2 === L.color) L.color2 = L.color === 'blue' ? 'amber' : 'blue'; }
+  else if (f === 'rate') L.fx.rate = +v;
+  else if (f === 'phase') L.fx.phase = v;
+  commit();
+});
+insp.addEventListener('input', e => {
+  const t = e.target, s = S.project?.sections[S.sel]; if (!s) return;
+  if (t.type === 'range' && t.dataset.g) {
+    const L = s.look[t.dataset.g], f = t.dataset.f;
+    if (f === 'size') L.fx.size = +t.value; else L[f] = +t.value;
+    t.nextElementSibling.textContent = f === 'dim' ? t.value + '%' : t.value;
+    S.compiled = compile(S.project); tl.setCues(S.compiled.cues);
+  }
+});
+insp.addEventListener('pointerdown', e => { if (e.target.type === 'range') snapshot(); });
+insp.addEventListener('change', e => {
+  const t = e.target, s = S.project?.sections[S.sel]; if (!s) return;
+  if (t.type === 'range') { commit(); return; }
+  const f = t.dataset.f;
+  if (f === 'label') { snapshot(); s.label = t.value.trim() || s.label; commit(); }
+  if (f === 'type') { snapshot(); s.type = t.value; commit(); }
+  if (f === 'hit' || f === 'build') { snapshot(); s.accent[f] = t.checked; commit(); }
+});
+
+// ---------- 段落編輯（時間軸工具） ----------
+$('#btnSplit').onclick = () => {
+  const p = S.project; if (!p) return;
+  const i = p.sections.findIndex(s => S.t > s.start + 0.5 && S.t < s.end - 0.5);
+  if (i < 0) return toast('播放頭要在段落中間才能切開');
+  let t = S.t, bd = 1e9; for (const b of p.song.bars) { const d = Math.abs(b - S.t); if (d < bd && b > p.sections[i].start + 0.3 && b < p.sections[i].end - 0.3) { bd = d; t = b; } }
+  snapshot();
+  const a = p.sections[i], b = clone(a); b.id = uid(); b.start = t; a.end = t; b.label = a.label + ' 後段';
+  p.sections.splice(i + 1, 0, b); relabelBars(); S.sel = i + 1; commit(); toast('已在 ' + mmss(t) + ' 切開');
+};
+$('#btnMerge').onclick = () => {
+  const p = S.project; if (!p || S.sel < 0 || S.sel >= p.sections.length - 1) return toast('請先選一個段落（不能是最後一段）');
+  snapshot(); const a = p.sections[S.sel], b = p.sections[S.sel + 1]; a.end = b.end; p.sections.splice(S.sel + 1, 1); relabelBars(); commit(); toast('已合併');
+};
+
+// ---------- 播放 ----------
+function seek(t) { S.t = Math.max(0, t); if (S.audioReady) audio.currentTime = S.t; tl.setTime(S.t); }
+function togglePlay() {
+  if (!S.project) return;
+  if (!S.audioReady) return toast('這個專案沒有音檔，請重新「開啟歌曲」同一首');
+  if (audio.paused) { audio.currentTime = S.t; audio.play(); S.playing = true; $('#btnPlay').textContent = '❚❚'; }
+  else { audio.pause(); S.playing = false; $('#btnPlay').textContent = '▶'; }
+}
+audio.addEventListener('ended', () => { S.playing = false; $('#btnPlay').textContent = '▶'; });
+$('#btnPlay').onclick = togglePlay;
+
+let lastSec = -1, lastCue = -1;
+function frame() {
+  requestAnimationFrame(frame);
+  const p = S.project;
+  if (p && S.compiled) {
+    if (S.playing) { S.t = audio.currentTime; tl.setTime(S.t, true); }
+    const beat0 = p.song.beats?.[0] || 0;
+    const states = stateAt(S.compiled, S.fixtures, S.t, beat0);
+    // 背景 LED 跟著主色
+    const lit = states.filter((s, i) => S.fixtures[i].type !== 'blinder' && s.dim > 0.05);
+    const avg = lit.length ? [0, 1, 2].map(k => lit.reduce((a, s) => a + s.rgb[k] * s.dim, 0) / lit.length) : [0, 0, 0];
+    stage.update(states, { audienceCheck: $('#audCheck').checked, ledColor: p.stage?.ledWall ? avg.map(v => 0.025 + v * 0.12) : null });
+    $('#timeNow').textContent = mmss(S.t);
+    const k = cueIndexAt(S.compiled, S.t);
+    if (k !== lastCue) { lastCue = k; const c = S.compiled.cues[k]; const n = $('#nowCue'); if (c) { n.style.display = 'block'; n.innerHTML = `<b>Cue ${c.no}</b>${esc(c.name)}`; } else n.style.display = 'none'; }
+    const si = p.sections.findIndex(s => S.t >= s.start && S.t < s.end);
+    if (si !== lastSec) { lastSec = si; renderSections(); }
+    // 小節.拍
+    const beats = p.song.beats; let bi = -1; for (let i = 0; i < beats.length && beats[i] <= S.t + 0.02; i++) bi = i;
+    const bars = p.song.bars || []; let ba = -1; for (let i = 0; i < bars.length && bars[i] <= S.t + 0.02; i++) ba = i;
+    if (bi >= 0 && ba >= 0) {
+      const inBar = beats.filter(b => b >= bars[ba] - 0.02 && b <= S.t + 0.02).length;
+      $('#barBeat').textContent = `${ba + 1}.${inBar}`;
+      const dots = $('#beatDots'); const m = p.song.meter || 4;
+      if (dots.childElementCount !== m) dots.innerHTML = '<i></i>'.repeat(m);
+      const fresh = S.t - beats[bi] < 0.12;
+      [...dots.children].forEach((d, j) => d.className = (j === inBar - 1 && (fresh || !S.playing)) ? 'on' + (j === 0 ? ' down' : '') : '');
+    }
+  }
+  stage.render();
+}
+
+// ---------- 燈具與對應 ----------
+function openModal(html, onClick) {
+  $('#modalBox').innerHTML = html; $('#modal').hidden = false; $('#modalBox').onchange = null;
+  $('#modalBox').onclick = e => { if (e.target.closest('[data-close]')) closeModal(); else onClick?.(e); };
+}
+function closeModal() { $('#modal').hidden = true; }
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+
+let rigTab = 'rig';
+function rigModal() {
+  if (!S.project) { S.project = { rig: clone(DEFAULT_RIG), mapping: { colors: {}, positions: {}, effects: {} }, stage: { ledWall: true }, sections: [], song: { duration: 0, bpm: 120 } }; }
+  const p = S.project, rig = clone(p.rig), map = clone(p.mapping || { colors: {}, positions: {}, effects: {} }), stg = clone(p.stage || { ledWall: true });
+  const draw = () => {
+    const tabs = [['rig', '燈具'], ['colors', '顏色 → Color Preset'], ['positions', '位置 → Position Preset'], ['effects', '效果 → 你的效果 Preset'], ['stage', '舞台']];
+    let body = '';
+    if (rigTab === 'rig') body = `<div class="note">每一列是一組燈（＝MA3 裡的一個 <b>Group</b>）。匯出時會用「MA3 Group 編號」選燈，請填你 show 裡真正的 Group 號碼。</div>
+      <table class="grid"><thead><tr><th>名稱</th><th>類型</th><th>數量</th><th>位置</th><th>MA3 Group</th><th></th></tr></thead><tbody>
+      ${rig.map((g, i) => `<tr><td><input data-i="${i}" data-k="name" value="${esc(g.name)}"></td>
+        <td><select data-i="${i}" data-k="type">${Object.entries(FIXTURE_TYPES).map(([k, t]) => `<option value="${k}" ${k === g.type ? 'selected' : ''}>${t.name}</option>`).join('')}</select></td>
+        <td><input class="num" type="number" min="1" max="48" data-i="${i}" data-k="count" value="${g.count}"></td>
+        <td><select data-i="${i}" data-k="mount">${Object.entries(MOUNTS).map(([k, m]) => `<option value="${k}" ${k === g.mount ? 'selected' : ''}>${m.name}</option>`).join('')}</select></td>
+        <td><input class="num" type="number" min="1" max="9999" data-i="${i}" data-k="ma" value="${g.ma ?? ''}"></td>
+        <td><button class="btn sm" data-del="${i}">刪除</button></td></tr>`).join('')}
+      </tbody></table><div style="margin-top:10px"><button class="btn sm" data-add="1">＋ 新增一組燈</button></div>`;
+    if (rigTab === 'colors') body = `<div class="note">填你 show 裡 <b>Color Preset 編號</b>（例如 <b>4.3</b>）。<br>空白＝直接下 ColorRGB 數值（RGB 混色燈可用；只有色輪的燈一定要填 Preset）。</div>
+      <div class="mapcols">${COLORS.map(c => `<div class="maprow"><span style="display:block;width:40px;height:22px;border-radius:5px;background:${c.hex}"></span><span>${c.name}</span><input data-map="colors" data-key="${c.id}" placeholder="RGB 直接下" value="${esc(map.colors?.[c.id] || '')}"></div>`).join('')}</div>`;
+    if (rigTab === 'positions') body = `<div class="note">把工具裡的位置畫面對應到你的 <b>Position Preset</b>（例如 <b>2.5</b>）。沒填的位置匯出時<b>不會寫位置</b>（燈會維持原本位置）。<br>建議先在控台存好這幾個畫面，再回來填號碼。</div>
+      <div class="mapcols">${Object.entries(POSITIONS).map(([k, ps]) => `<div class="maprow">${posSVG(k, { mount: ps.for === 'hang' ? 'back' : 'floor', type: 'beam' })}<span>${ps.name}<br><small>${ps.hint}</small></span><input data-map="positions" data-key="${k}" placeholder="例如 2.1" value="${esc(map.positions?.[k] || '')}"></div>`).join('')}</div>`;
+    if (rigTab === 'effects') body = `<div class="note">（選填）如果你已經有做好的效果 Preset（例如池 23 的 Sin、Swing），可以填在這裡，匯出時就用你的效果、速度依 BPM 換算。<br>空白＝由外掛自動建立效果（Phaser 步驟）。</div>
+      <div class="mapcols">${Object.entries(EFFECTS).filter(([, e]) => e.kind).map(([k, ef]) => `<div class="maprow">${fxSVG(k)}<span>${ef.name}<br><small>${ef.hint}</small></span><input data-map="effects" data-key="${k}" placeholder="自動建立" value="${esc(map.effects?.[k] || '')}"></div>`).join('')}</div>`;
+    if (rigTab === 'stage') body = `<label class="chk"><input type="checkbox" id="ledWall" ${stg.ledWall ? 'checked' : ''}> 舞台後方有 LED 螢幕（會檢查地排光束是否擋畫面）</label>
+      <div class="note">燈具位置是以「12 米寬、8 米深」的一般教會／劇場舞台自動排列，主要用來看畫面感與檢查有沒有打到觀眾，不是精準的燈位圖。</div>`;
+    $('#modalBox').innerHTML = `<div class="modal-head"><b>燈具與 MA3 對應</b><button class="btn icon" data-close>✕</button></div>
+      <div class="modal-body"><div class="tabs">${tabs.map(([k, n]) => `<button data-tab="${k}" class="${k === rigTab ? 'on' : ''}">${n}</button>`).join('')}</div>${body}</div>
+      <div class="modal-foot"><button class="btn" data-reset="1">恢復預設燈具</button><span style="flex:1"></span><button class="btn" data-close>取消</button><button class="btn primary" data-ok="1">套用</button></div>`;
+  };
+  openModal('', e => {
+    const t = e.target;
+    if (t.dataset.tab) { collect(); rigTab = t.dataset.tab; draw(); }
+    if (t.dataset.add) { collect(); const n = rig.length + 1; rig.push({ id: 'g' + uid(), name: '新燈組 ' + n, type: 'par', count: 6, mount: 'mid', ma: Math.max(0, ...rig.map(g => g.ma || 0)) + 1 }); draw(); }
+    if (t.dataset.del) { collect(); rig.splice(+t.dataset.del, 1); draw(); }
+    if (t.dataset.reset) { rig.splice(0, rig.length, ...clone(DEFAULT_RIG)); draw(); }
+    if (t.dataset.ok) { collect(); snapshot(); p.rig = rig; p.mapping = map; p.stage = stg; const ids = new Set(rig.map(g => g.id)); p.sections.forEach(s => { for (const k of Object.keys(s.look || {})) if (!ids.has(k)) delete s.look[k]; }); stage.setLedWall(stg.ledWall); closeModal(); if (p.sections.length) commit(true); else { S.fixtures = buildFixtures(rig); stage.setFixtures(S.fixtures); } toast('已套用燈具設定'); }
+  });
+  const collect = () => {
+    $('#modalBox').querySelectorAll('[data-i]').forEach(inp => { const g = rig[+inp.dataset.i]; if (!g) return; const k = inp.dataset.k; g[k] = ['count', 'ma'].includes(k) ? (inp.value === '' ? null : +inp.value) : inp.value; });
+    $('#modalBox').querySelectorAll('[data-map]').forEach(inp => { map[inp.dataset.map] = map[inp.dataset.map] || {}; const v = inp.value.trim(); if (v) map[inp.dataset.map][inp.dataset.key] = v; else delete map[inp.dataset.map][inp.dataset.key]; });
+    const lw = $('#ledWall'); if (lw) stg.ledWall = lw.checked;
+  };
+  draw();
+}
+$('#btnRig').onclick = rigModal;
+
+// ---------- 規則檢查 ----------
+function rulesModal() {
+  runRules();
+  const r = S.rules, lv = { error: '✖', warn: '▲', info: 'ℹ' };
+  const html = `<div class="modal-head"><b>硬規則檢查</b><button class="btn icon" data-close>✕</button></div>
+  <div class="modal-body">
+    <div class="note">檢查項目：開頭不可全暗太久、結尾要收光、光束不可打到觀眾（含效果擺動範圍）、燈亮著換位置、一段顏色太多（換色盤感）、整首主色太多、換場接近全黑、地排擋背景 LED。點一項會跳到那個時間點。</div>
+    ${r.length ? `<div class="rules">${r.map((x, i) => `<div class="rule ${x.level}" data-r="${i}"><span class="lv">${lv[x.level]}</span><span>${esc(x.msg)}</span><span class="tm">${mmss(x.t)}</span></div>`).join('')}</div>` : '<div class="note" style="color:var(--ok)">✓ 全部通過</div>'}
+  </div><div class="modal-foot"><button class="btn" data-close>關閉</button></div>`;
+  openModal(html, e => { const el = e.target.closest('[data-r]'); if (!el) return; const x = r[+el.dataset.r]; closeModal(); if (x.secIdx >= 0) selectSection(x.secIdx, false); seek(Math.max(0, x.t)); tl.setTime(S.t, true); });
+}
+$('#btnRules').onclick = rulesModal;
+
+// ---------- 自動配燈 ----------
+$('#btnAuto').onclick = () => {
+  if (!S.project) return;
+  if (!confirm('會用目前的色彩方案，重新建議「每一段」的燈光（會覆蓋你手動改過的內容，可用 ⌘Z 復原）。繼續？')) return;
+  snapshot(); suggestAll(S.project); commit(); toast('已重新自動配燈');
+};
+
+// ---------- 匯出 ----------
+function exportModal() {
+  const p = S.project; if (!p) return;
+  runRules();
+  p.export = p.export || {}; if (p.export.endTime == null) p.export.endTime = +guessEnd(p.song).toFixed(1);
+  const draw = () => {
+    const { cues, notes } = buildMA3(p);
+    const errs = S.rules.filter(r => r.level === 'error');
+    $('#modalBox').innerHTML = `<div class="modal-head"><b>匯出到 grandMA3</b><button class="btn icon" data-close>✕</button></div>
+    <div class="modal-body">
+      <div class="form2">
+        <label>Sequence 編號<input type="number" min="1" max="9999" id="exSeq" value="${p.export.seq || 101}"></label>
+        <label>Sequence 名稱<input id="exName" value="${esc(p.export.name || p.song.name)}"></label>
+        <label>Cue 觸發方式<select id="exTrig"><option value="time" ${p.export.trig === 'time' ? 'selected' : ''}>第一個手動 Go，之後依歌曲時間自動跑</option><option value="go" ${p.export.trig === 'go' ? 'selected' : ''}>每個 Cue 都手動 Go</option></select></label>
+        <label>Sequence 已存在時<select id="exRep"><option value="1" ${p.export.replace !== false ? 'selected' : ''}>整個刪掉重建</option><option value="0" ${p.export.replace === false ? 'selected' : ''}>逐個 Cue 覆蓋</option></select></label>
+        <label>收光時間（秒）<input type="number" step="0.1" id="exEnd" value="${p.export.endTime}"></label>
+        <label>收光淡出（秒）<input type="number" step="0.5" id="exEndFade" value="${p.export.endFade ?? 3}"></label>
+      </div>
+      ${errs.length ? `<div class="note" style="border-color:#6a2530"><b style="color:var(--err)">還有 ${errs.length} 個硬規則錯誤</b>：${esc(errs[0].msg)}${errs.length > 1 ? ' …' : ''}　<a href="#" data-rules="1" style="color:var(--acc)">查看</a></div>` : '<div class="note" style="color:var(--ok)">✓ 硬規則檢查沒有錯誤</div>'}
+      ${notes.length ? `<div class="note">${notes.map(n => '• ' + esc(n)).join('<br>')}</div>` : ''}
+      <div class="lbl" style="margin-top:10px">即將建立 ${cues.length} 個 Cue</div>
+      <div class="cuetable"><table class="grid"><thead><tr><th>Cue</th><th>名稱</th><th>時間</th><th>淡入</th><th>觸發</th><th>指令數</th></tr></thead><tbody>
+        ${cues.map(c => `<tr><td><b style="font-family:var(--mono)">${c.no}</b></td><td>${esc(c.name)}</td><td class="k">${mmss(c.t)}</td><td class="k">${c.fade}s</td><td class="k">${c.trig === 'Time' ? '自動 +' + c.tt + 's' : 'Go'}</td><td class="k">${c.cmds.length}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="note"><b>怎麼匯入 MA3：</b><ol style="margin:6px 0 0;padding-left:18px">
+        <li>下載 .zip，解壓縮後把 <b>.xml</b> 和 <b>.lua</b> 一起放進 <code>gma3_library/datapools/plugins/</code>（控台用 USB：<code>grandMA3/gma3_library/datapools/plugins/</code>）</li>
+        <li>MA3 → Plugin 池 → 空格 → Edit → Import，選這個外掛</li>
+        <li>執行外掛、按 OK，就會在 Sequence ${p.export.seq || 101} 建好所有 Cue（執行前先存檔）</li></ol></div>
+      <details><summary style="cursor:pointer;color:var(--dim);font-size:12.5px">看產生的 Lua 程式</summary><pre class="code" id="luaPrev"></pre></details>
+    </div>
+    <div class="modal-foot"><button class="btn" data-csv="1">Cue 表（.csv）</button><button class="btn" data-proj="1">專案檔（.json）</button><span style="flex:1"></span><button class="btn" data-close>關閉</button><button class="btn primary" data-zip="1">⬇ 下載 MA3 外掛（.zip）</button></div>`;
+    $('#luaPrev').textContent = pluginFiles(p).lua;
+  };
+  const collect = () => {
+    p.export.seq = +$('#exSeq').value || 101; p.export.name = $('#exName').value.trim(); p.export.trig = $('#exTrig').value; p.export.replace = $('#exRep').value === '1';
+    p.export.endTime = +$('#exEnd').value; p.export.endFade = +$('#exEndFade').value; save();
+  };
+  openModal('', async e => {
+    const t = e.target;
+    if (t.dataset.rules) { e.preventDefault(); rulesModal(); return; }
+    if (t.dataset.csv) { collect(); download(`${p.song.name}_Cue表.csv`, cueSheetCSV(p), 'text/csv'); }
+    if (t.dataset.proj) { collect(); downloadProject(); }
+    if (t.dataset.zip) {
+      collect(); commit();
+      const f = pluginFiles(p);
+      if (!window.JSZip) { download(f.base + '.lua', f.lua, 'text/plain'); download(f.base + '.xml', f.xml, 'text/xml'); return; }
+      const z = new JSZip(); z.file(f.base + '.xml', f.xml); z.file(f.base + '.lua', f.lua); z.file('匯入說明.txt', f.readme);
+      download(`${f.base}_${p.song.name.replace(/[\\/:*?"<>|]/g, '_')}.zip`, await z.generateAsync({ type: 'blob' }));
+      toast('已下載 MA3 外掛');
+    }
+  });
+  draw();
+  $('#modalBox').onchange = () => { collect(); commit(); draw(); };
+}
+$('#btnExport').onclick = exportModal;
+function downloadProject() { const p = S.project; download(`${p.song.name}_燈Cue專案.json`, JSON.stringify(p), 'application/json'); }
+
+// ---------- 說明 ----------
+function helpModal() {
+  openModal(`<div class="modal-head"><b>使用說明</b><button class="btn icon" data-close>✕</button></div><div class="modal-body help">
+  <h4>1. 載入歌曲</h4><p>把 MP3／WAV 拖進中間舞台，或貼音訊檔網址。系統會在你的瀏覽器裡分析：BPM、拍號、拍點與小節、調性、節奏類型（直拍／Shuffle／三連音／四拍大鼓）、曲風推估、能量曲線，並自動切出段落（前奏／主歌／導歌／副歌／間奏／橋段／尾奏）。</p>
+  <p><b>YouTube／Spotify 連結</b>：這些網站不允許網頁直接取得音訊，請先下載成音檔再拖進來。</p>
+  <h4>2. 修正分析結果</h4><p>BPM 可一鍵改成倍速／半速；拍號可切換。段落可以在時間軸上拖邊界（自動對齊小節，按住 Option 對齊拍）、用「✂ 在播放頭切開」「⊕ 與下一段合併」，也可在右側改名稱和類型。</p>
+  <h4>3. 設定每段燈光</h4><p>右側每一組燈可以開關、調亮度、選顏色、選位置畫面（圖示就是光束形狀）、Zoom、效果（呼吸、追逐、脈衝、頻閃、畫圓、左右擺、上下擺、雙色交替、彩虹），效果的週期跟 BPM 同步，相位可選同步／流動／對稱／奇偶。</p>
+  <p>「套用到全部副歌」可以一次把設定複製到同類型段落；「自動配燈」會依段落類型、能量和色彩方案給你一份草稿。</p>
+  <h4>4. 3D 預覽與規則檢查</h4><p>播放時 3D 舞台會照 Cue 跑，和匯出的內容是同一份計算。「規則檢查」會抓：開頭全暗、結尾沒收、打到觀眾、亮著換位置、顏色太多、換場全黑等問題。</p>
+  <p>燈在暗的時候會自動「預先換到下一段的位置／顏色」（Move in Dark）；亮著要換到很不一樣的位置（例如天空↔舞台）時，會自動插入「暗中換位」Cue。</p>
+  <h4>5. 匯出到 MA3</h4><ol><li>先到「💡 燈具與對應」填你的 MA3 Group 編號、Color／Position Preset 編號</li><li>按「⬇ 匯出 MA3」下載外掛 .zip</li><li>把 .xml 和 .lua 放進 <code>gma3_library/datapools/plugins/</code>，在 Plugin 池 Import 後執行</li></ol>
+  <p>外掛會先詢問，再在指定的 Sequence 建好全部 Cue（含淡入時間、Cue 名稱、自動跟隨時間）。適用 grandMA3 v2.x（onPC 與控台）。</p>
+  <h4>隱私</h4><p>歌曲只在你的電腦上分析，不會上傳；專案存在瀏覽器裡，也可以下載成 .json 備份。</p>
+  </div><div class="modal-foot"><button class="btn primary" data-close>知道了</button></div>`);
+}
+
+// ---------- 開檔與選單 ----------
+$('#btnOpen').onclick = () => $('#fileIn').click();
+$('#btnPick').onclick = () => $('#fileIn').click();
+$('#btnDemo').onclick = loadDemo;
+$('#fileIn').onchange = e => { const f = e.target.files[0]; if (f) loadSong(f, f.name); e.target.value = ''; };
+$('#btnUrl').onclick = async () => {
+  const u = $('#urlIn').value.trim(); if (!u) return;
+  if (/youtube\.com|youtu\.be|spotify\.com|music\.apple|soundcloud\.com|kkbox|streetvoice/i.test(u)) return toast('串流網站（YouTube、Spotify…）不允許網頁直接取得音訊，請先下載成 MP3／WAV 再拖進來', 6000);
+  try { progress(0.02, '下載音訊…'); const r = await fetch(u); if (!r.ok) throw new Error('HTTP ' + r.status); const b = await r.blob(); await loadSong(b, decodeURIComponent(u.split('/').pop().split('?')[0]) || 'song'); }
+  catch (e) { progress(null); toast('無法從這個網址下載（對方網站可能不允許跨站讀取）。請先下載檔案再拖進來。', 6000); }
+};
+const drop = $('#drop');
+['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); if (ev === 'dragleave' && e.relatedTarget) return; drop.classList.remove('over'); }));
+document.addEventListener('drop', e => { const f = e.dataTransfer?.files?.[0]; if (!f) return; if (/\.json$/i.test(f.name)) openProjectFile(f); else loadSong(f, f.name); });
+
+$('#btnMenu').onclick = e => { e.stopPropagation(); $('#menuPop').classList.toggle('open'); };
+document.addEventListener('click', () => $('#menuPop').classList.remove('open'));
+$('#menuPop').onclick = e => {
+  const a = e.target.closest('[data-act]')?.dataset.act;
+  if (a === 'saveProj') S.project?.song?.duration ? downloadProject() : toast('還沒有專案');
+  if (a === 'loadProj') $('#projIn').click();
+  if (a === 'demo') loadDemo();
+  if (a === 'undo') undo();
+  if (a === 'help') helpModal();
+  if (a === 'reset' && confirm('清除目前的專案和歌曲？')) { localStorage.removeItem(LS); location.reload(); }
+};
+$('#projIn').onchange = e => { const f = e.target.files[0]; if (f) openProjectFile(f); e.target.value = ''; };
+async function openProjectFile(f) {
+  try { const p = JSON.parse(await f.text()); if (!p.song || !p.sections) throw 0; S.project = p; S.sel = 0; S.audioReady = false; audio.removeAttribute('src');
+    $('#drop').classList.add('hide'); enableUI(); commit(true); seek(0); toast('已開啟專案。要播放請再「開啟歌曲」同一首（燈光設定會保留）', 5000);
+    S.hadAudio = false;
+  } catch (e) { toast('這不是有效的專案檔'); }
+}
+
+// 視角／霧氣
+document.querySelector('.views').onclick = e => { const b = e.target.closest('[data-view]'); if (!b) return; stage.view(b.dataset.view); document.querySelectorAll('.views button').forEach(x => x.classList.toggle('on', x === b)); };
+$('#haze').oninput = e => stage.setHaze(e.target.value / 100);
+$('#tlZoom').oninput = e => tl.setZoom(+e.target.value);
+
+// 鍵盤
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input, select, textarea')) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  if ((e.metaKey || e.ctrlKey) && e.key === 'z') { e.preventDefault(); undo(); }
+  if (!S.project) return;
+  if (e.key === 'ArrowRight') { selectSection(Math.min(S.project.sections.length - 1, S.sel + 1), true); }
+  if (e.key === 'ArrowLeft') { selectSection(Math.max(0, S.sel - 1), true); }
+});
+
+
+// ---------- 啟動 ----------
+(async function boot() {
+  try {
+    const raw = localStorage.getItem(LS);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p?.song?.duration && p.sections?.length) {
+        S.project = p; S.sel = 0; $('#drop').classList.add('hide'); enableUI(); stage.setLedWall(p.stage?.ledWall); commit(true);
+        S.hadAudio = false; const a = await loadAudioBlob(); if (a?.blob) setAudio(a.blob); else toast('已還原上次的專案；要播放請重新開啟歌曲檔', 4000);
+        seek(0);
+      }
+    }
+  } catch (e) { console.warn(e); }
+  if (!S.project) { S.fixtures = buildFixtures(DEFAULT_RIG); stage.setFixtures(S.fixtures); }
+  frame();
+})();

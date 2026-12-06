@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MA3 燈 Cue 工作台</title>
+<meta name="description" content="上傳歌曲 → 自動分析段落與 BPM → 圖像化設定每段燈光與效果 → 3D 預覽 → 匯出 grandMA3 Sequence 外掛">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><path d='M32 6 12 58h40z' fill='%23ffb020' opacity='.9'/><circle cx='32' cy='8' r='6' fill='%23fff'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><svg viewBox="0 0 64 64" width="22" height="22"><path d="M32 6 12 58h40z" fill="#ffb020" opacity=".85"/><circle cx="32" cy="8" r="6" fill="#fff"/></svg>
+    <b>MA3 燈 Cue 工作台</b><span class="ver">v1.0</span></div>
+  <div class="songname" id="songName">尚未載入歌曲</div>
+  <nav class="actions">
+    <button id="btnOpen" class="btn">🎵 開啟歌曲</button>
+    <button id="btnRig" class="btn">💡 燈具與對應</button>
+    <button id="btnAuto" class="btn" disabled>✨ 自動配燈</button>
+    <button id="btnRules" class="btn" disabled>🛡 規則檢查 <span class="badge" id="ruleBadge">0</span></button>
+    <button id="btnExport" class="btn primary" disabled>⬇ 匯出 MA3</button>
+    <div class="menu"><button class="btn icon" id="btnMenu" title="更多">⋯</button>
+      <div class="menu-pop" id="menuPop">
+        <button data-act="saveProj">💾 下載專案檔（.json）</button>
+        <button data-act="loadProj">📂 開啟專案檔</button>
+        <button data-act="demo">🎛 載入示範歌曲</button>
+        <button data-act="undo">↶ 復原（⌘Z）</button>
+        <button data-act="help">❓ 使用說明</button>
+        <button data-act="reset">🗑 清除全部重來</button>
+      </div></div>
+  </nav>
+</header>
+
+<main class="layout">
+  <aside class="left" id="leftPanel">
+    <section class="card" id="analysisCard">
+      <h3>歌曲分析</h3>
+      <div class="empty-hint">載入歌曲後會自動辨識 BPM、拍號、調性、節奏類型、曲風與段落。</div>
+    </section>
+    <section class="card" id="paletteCard" hidden>
+      <h3>色彩方案 <small>自動配燈用</small></h3>
+      <div class="palettes" id="palettes"></div>
+    </section>
+    <section class="card grow" id="sectionsCard" hidden>
+      <h3>段落 <small id="secCount"></small></h3>
+      <ol class="seclist" id="secList"></ol>
+    </section>
+  </aside>
+
+  <section class="center">
+    <div class="stage" id="stage">
+      <div class="stage-ui">
+        <div class="views">
+          <button data-view="audience" class="on">觀眾席</button><button data-view="side">側面</button><button data-view="top">俯視</button><button data-view="stage">台上</button>
+        </div>
+        <label class="haze">霧氣 <input type="range" id="haze" min="0" max="100" value="65"></label>
+        <label class="chk"><input type="checkbox" id="audCheck" checked> 觀眾區警示</label>
+      </div>
+      <div class="nowcue" id="nowCue"></div>
+      <div class="beatdots" id="beatDots"></div>
+      <div class="drop" id="drop">
+        <div class="drop-inner">
+          <div class="big">把歌曲拖進來</div>
+          <div class="sub">MP3／WAV／M4A／FLAC… 或</div>
+          <div class="row"><button class="btn primary" id="btnPick">選擇檔案</button><button class="btn" id="btnDemo">先用示範歌曲試試</button></div>
+          <div class="url"><input id="urlIn" placeholder="或貼上音訊檔網址（https://…/song.mp3）"><button class="btn" id="btnUrl">載入</button></div>
+          <div class="tiny">檔案只在你的瀏覽器裡分析，不會上傳到任何伺服器。</div>
+        </div>
+      </div>
+      <div class="progress" id="progress" hidden><div class="bar"><i id="progBar"></i></div><span id="progText">分析中…</span></div>
+    </div>
+  </section>
+
+  <aside class="right" id="inspector">
+    <div class="empty-hint pad">選一個段落（左邊清單或下方時間軸）來設定燈光。</div>
+  </aside>
+
+  <footer class="timeline-wrap">
+    <div class="transport">
+      <button class="btn icon" id="btnPlay" title="播放／暫停（空白鍵）">▶</button>
+      <span class="time" id="timeNow">0:00.0</span><span class="time dim" id="timeDur">/ 0:00</span>
+      <span class="bb" id="barBeat">—</span>
+      <div class="tl-tools">
+        <button class="btn sm" id="btnSplit" title="在播放頭位置（對齊小節）切開段落">✂ 在播放頭切開</button>
+        <button class="btn sm" id="btnMerge" title="把選取段落和下一段合併">⊕ 與下一段合併</button>
+        <label class="zoom">縮放 <input type="range" id="tlZoom" min="4" max="80" value="14"></label>
+      </div>
+    </div>
+    <div class="tl-scroll" id="tlScroll"><canvas id="tl"></canvas></div>
+  </footer>
+</main>
+
+<input type="file" id="fileIn" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg" hidden>
+<input type="file" id="projIn" accept=".json,application/json" hidden>
+<audio id="audio" preload="auto"></audio>
+<div class="modal" id="modal" hidden><div class="modal-box" id="modalBox"></div></div>
+<div class="toast" id="toast"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
