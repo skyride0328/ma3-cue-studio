@@ -4,3 +4,8 @@ node_modules/
 test/out/
 *.wav
 *.mp3
+*.mp4
+*.mov
+*.m4v
+*.webm
+test_media/

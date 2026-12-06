@@ -47,24 +47,26 @@ export const COLORS = [
 ];
 export const colorById = id => COLORS.find(c => c.id === id) || COLORS[0];
 
-// 位置：回傳光束方向（舞台座標：x 右、y 上、z 往觀眾）
-// fx: { x, y, z, i, n, hang, mount }
+// 位置：回傳光束方向（x 右、y 上、z 往觀眾）。F＝場館舞台範圍（floorY 舞台面高、zFront 台口、zBack 舞台後緣、zCenter 表演中心、halfW 半寬、wallZ 背牆、skyY 空中高度）
+// fx: { x, y, z, i, n, hang }
 const norm = v => { const l = Math.hypot(...v) || 1; return v.map(a => a / l); };
 const toward = (fx, t) => norm([t[0] - fx.x, t[1] - fx.y, t[2] - fx.z]);
 const u = fx => fx.n > 1 ? fx.i / (fx.n - 1) - 0.5 : 0; // -0.5..0.5
+const cl = (v, a, b) => Math.max(a, Math.min(b, v));
 export const POSITIONS = {
-  down:       { name: '垂直往下',   hint: '每台燈正下方', for: 'hang', dir: fx => toward(fx, [fx.x, 0, fx.z]) },
-  center:     { name: '集中中央',   hint: '全部打舞台中心', for: 'hang', dir: fx => toward(fx, [0, 0, 0.5]) },
-  front:      { name: '集中前區',   hint: '主唱／講台位置', for: 'hang', dir: fx => toward(fx, [0, 0, 2.6]) },
-  fanDown:    { name: '舞台扇形',   hint: '往下向外打開', for: 'hang', dir: fx => toward(fx, [fx.x * 1.7, 0, fx.z + 1.2]) },
-  crossDown:  { name: '舞台交叉',   hint: '左右對打成 X', for: 'hang', dir: fx => toward(fx, [-fx.x * 0.9, 0, 1.0]) },
-  stageEdge:  { name: '舞台前緣',   hint: '不超過台口', for: 'hang', dir: fx => toward(fx, [fx.x * 0.85, 0, 3.4]) },
-  backWall:   { name: '打背牆',     hint: '背景畫面', for: 'any', dir: fx => toward(fx, [fx.x * 1.05, 3.2, -4.5]) },
-  skyStraight:{ name: '天空直上',   hint: '平行往上', for: 'any', dir: fx => norm([0, 1, -0.12]) },
-  skyFan:     { name: '天空扇形',   hint: '往上散開', for: 'any', dir: fx => norm([u(fx) * 1.3, 1, -0.25]) },
-  skyCross:   { name: '天空交叉',   hint: '往上對打 X', for: 'any', dir: fx => norm([-u(fx) * 1.2, 1, -0.2]) },
-  skyBack:    { name: '天空往後倒', hint: '往後牆上方', for: 'any', dir: fx => norm([u(fx) * 0.6, 1, -0.9]) },
-  focusHigh:  { name: '聚焦高點',   hint: '光束在空中交會', for: 'any', dir: fx => toward(fx, [0, 9, -2.5]) },
+  down:       { name: '垂直往下',   hint: '每台燈正下方', for: 'hang', dir: (fx, F) => toward(fx, [fx.x, F.floorY, fx.z]) },
+  center:     { name: '集中中央',   hint: '全部打舞台中心', for: 'hang', dir: (fx, F) => toward(fx, [0, F.floorY, F.zCenter]) },
+  front:      { name: '集中前區',   hint: '主唱／講台位置', for: 'hang', dir: (fx, F) => toward(fx, [0, F.floorY, F.zFront - 1.6]) },
+  fanDown:    { name: '舞台扇形',   hint: '往下向外打開', for: 'hang', dir: (fx, F) => toward(fx, [cl(fx.x * 1.7, -F.halfW * 0.9, F.halfW * 0.9), F.floorY, cl(fx.z + 1.2, F.zBack + 0.5, F.zFront - 0.5)]) },
+  crossDown:  { name: '舞台交叉',   hint: '左右對打成 X', for: 'hang', dir: (fx, F) => toward(fx, [cl(-fx.x * 0.9, -F.halfW * 0.9, F.halfW * 0.9), F.floorY, F.zCenter + 0.5]) },
+  stageEdge:  { name: '舞台前緣',   hint: '不超過台口', for: 'hang', dir: (fx, F) => toward(fx, [cl(fx.x * 0.85, -F.halfW * 0.9, F.halfW * 0.9), F.floorY, F.zFront - 0.8]) },
+  backWall:   { name: '打背牆',     hint: '背景畫面', for: 'any', dir: (fx, F) => toward(fx, [fx.x * 1.05, F.floorY + 3.2, F.wallZ + 0.2]) },
+  skyStraight:{ name: '天空直上',   hint: '平行往上', for: 'any', air: true, dir: () => norm([0, 1, -0.12]) },
+  skyFan:     { name: '天空扇形',   hint: '往上散開', for: 'any', air: true, dir: fx => norm([u(fx) * 1.3, 1, -0.25]) },
+  skyCross:   { name: '天空交叉',   hint: '往上對打 X', for: 'any', air: true, dir: fx => norm([-u(fx) * 1.2, 1, -0.2]) },
+  skyBack:    { name: '天空往後倒', hint: '往後牆上方', for: 'any', air: true, dir: fx => norm([u(fx) * 0.6, 1, -0.9]) },
+  focusHigh:  { name: '聚焦高點',   hint: '光束在空中交會', for: 'any', air: true, dir: (fx, F) => toward(fx, [0, F.floorY + F.skyY, F.zCenter - 2]) },
+  airCross:   { name: '空中橫切',   hint: '橫越舞台上空', for: 'any', air: true, dir: (fx, F) => toward(fx, [-Math.sign(fx.x || 1) * F.halfW * 0.8, Math.max(F.floorY + 4.5, fx.y - 1.2), cl(fx.z + 1.5, F.zBack, F.zFront)]) },
 };
 export const DEFAULT_POS = { hang: 'center', floor: 'skyFan' };
 

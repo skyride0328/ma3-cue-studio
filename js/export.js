@@ -13,6 +13,14 @@ function colorCmds(project, id) {
   const c = colorById(id); return RGB.map((a, i) => `${A(a)} At ${c.rgb[i]}`);
 }
 
+// 燈組 → MA3 選燈指令：「5」＝Group 5；「Fixture 1 Thru 17」「Group 12」原樣使用
+export function selCmd(g) {
+  const v = String(g.sel ?? g.ma ?? '').trim();
+  if (!v) return null;
+  if (/^\d+$/.test(v)) return `Group ${v}`;
+  if (/^(Group|Fixture)\s+[\d\s.+\-Thruthru]+$/i.test(v)) return v.replace(/^group/i, 'Group').replace(/^fixture/i, 'Fixture').replace(/\bthru\b/gi, 'Thru');
+  return null;
+}
 // 回傳 { cues:[{no,name,t,fade,trig,tt,cmds}], notes:[] }
 export function buildMA3(project) {
   const compiled = compile(project);
@@ -26,8 +34,9 @@ export function buildMA3(project) {
     for (const g of rig) {
       const s = c.st[g.id]; if (!s) continue;
       const T = FIXTURE_TYPES[g.type] || {};
-      if (!g.ma) { notes.add(`「${g.name}」沒有填 MA3 Group 編號，不會寫進 Sequence`); continue; }
-      cmds.push('ClearSelection', `Group ${g.ma}`, `At ${Math.round(s.dim)}`);
+      const sel = selCmd(g);
+      if (!sel) { notes.add(`「${g.name}」沒有填 MA3 選燈（Group 編號或 Fixture 號碼），不會寫進 Sequence`); continue; }
+      cmds.push('ClearSelection', sel, `At ${Math.round(s.dim)}`);
       if (s.dimFade != null) cmds.push(`${A('Dimmer')} At Fade ${s.dimFade}`);
       if (T.mover && s.pos) {
         const p = project.mapping?.positions?.[s.pos];
@@ -198,8 +207,8 @@ Sequence：${seq}（${cues.length} 個 Cue，觸發方式：${ex.trig === 'time'
 2. 在 MA3 打開 Plugin 池 → 選一個空格 → Edit → Import → 選 ${base}（USB 的話先切到隨身碟）
    或在命令列打：Import Plugin Library "${base}.xml" At Plugin 99
 3. 點一下那個 Plugin 執行，按 OK 確認，就會在 Sequence ${seq} 建好所有 Cue。
-4. 執行前請先確認 show 裡有這些 Group：
-${project.rig.map(g => `   Group ${g.ma ?? '（未填）'}  ${g.name}（${FIXTURE_TYPES[g.type]?.name || g.type}）`).join('\n')}
+4. 執行前請先確認 show 裡有這些燈（Group／Fixture 號碼）：
+${project.rig.map(g => `   ${selCmd(g) || '（未填）'}  ${g.name}（${FIXTURE_TYPES[g.type]?.name || g.type}）`).join('\n')}
 
 注意事項：
 ${notes.length ? notes.map(n => ' - ' + n).join('\n') : ' - 無'}

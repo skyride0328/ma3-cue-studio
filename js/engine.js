@@ -1,32 +1,41 @@
 // 燈光狀態引擎：燈具配置 → 段落編成 Cue（含暗中換位、閃一下）→ 任意時間點的每台燈狀態
 // 3D 預覽、硬規則檢查、MA3 匯出都吃同一份 compile() 結果，確保看到的＝匯出的
 import { FIXTURE_TYPES, MOUNTS, POSITIONS, DEFAULT_POS, EFFECTS, COLORS, colorById } from './library.js';
+import { frame, mapGeneric } from './venue.js';
 
 const norm = v => { const l = Math.hypot(...v) || 1; return v.map(a => a / l); };
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
 // ---------- 燈具配置 ----------
+export const groupHang = g => g.hang ?? (MOUNTS[g.mount] || {}).hang ?? true;
 export function buildFixtures(rig) {
   const out = [];
   for (const g of rig) {
+    const base = { gid: g.id, type: g.type, beam: g.beam, k: g.k };
+    if (g.fixtures?.length) {
+      const n = g.fixtures.length;
+      g.fixtures.forEach((f, i) => out.push({ ...base, i, n, fid: f.fid, x: f.x, y: f.y, z: f.z, aim: f.aim, hang: g.hang ?? f.y > 3, mount: g.mount }));
+      continue;
+    }
     const m = MOUNTS[g.mount] || MOUNTS.back, n = Math.max(1, g.count | 0);
     for (let i = 0; i < n; i++) {
       let x, y = m.y, z = m.z;
       if (m.side) { const left = i < Math.ceil(n / 2), k = left ? i : i - Math.ceil(n / 2), kn = left ? Math.ceil(n / 2) : n - Math.ceil(n / 2);
         x = left ? -m.width / 2 : m.width / 2; y = 1.2 + (kn > 1 ? k / (kn - 1) : 0.5) * 4; z = -2.5 + (kn > 1 ? k / (kn - 1) : 0.5) * 4; }
       else x = n > 1 ? -m.width / 2 + m.width * i / (n - 1) : 0;
-      if (g.type === 'bar' || g.type === 'blinder') { /* 等距 */ }
-      out.push({ gid: g.id, type: g.type, i, n, x, y, z, hang: m.hang, mount: g.mount, side: !!m.side });
+      [x, y, z] = mapGeneric([x, y, z]);
+      out.push({ ...base, i, n, x, y, z, hang: m.hang, mount: g.mount, side: !!m.side });
     }
   }
   return out;
 }
 
 export function isMover(g) { return FIXTURE_TYPES[g.type]?.mover; }
-export function posFamily(key) { return key && key.startsWith('sky') || key === 'focusHigh' ? 'sky' : 'stage'; }
+export function posFamily(key) { return POSITIONS[key]?.air ? 'sky' : 'stage'; }
 
 // 不會動的燈具固定方向
 export function fixedDir(fx) {
+  if (fx.aim) return fx.aim;
   switch (fx.type) {
     case 'bar': return fx.mount === 'wall' ? norm([0, 1, -0.05]) : fx.hang ? norm([0, -1, 0.15]) : norm([0, 1, -0.3]);
     case 'par': return fx.hang ? norm([fx.x * -0.05, -1, 0.35]) : norm([0, 1, -0.6]);
@@ -36,22 +45,21 @@ export function fixedDir(fx) {
   }
 }
 
-export function posDir(key, fx) {
+export function posDir(key, fx, F = frame()) {
   const p = POSITIONS[key] || POSITIONS[fx.hang ? DEFAULT_POS.hang : DEFAULT_POS.floor];
-  let d = p.dir(fx);
-  if (fx.side && key && !key.startsWith('sky')) d = norm([d[0], d[1], d[2]]);
-  return d;
+  return p.dir(fx, F);
 }
 
 export function positionsFor(g) {
-  const hang = (MOUNTS[g.mount] || {}).hang;
+  if (g.posSet === 'air') return Object.entries(POSITIONS).filter(([, p]) => p.air).map(([k]) => k);
+  const hang = groupHang(g);
   return Object.entries(POSITIONS).filter(([, p]) => p.for === 'any' || (p.for === 'hang' && hang)).map(([k]) => k);
 }
 
 // ---------- 預設燈光 ----------
 export function emptyGroupLook(g) {
-  const hang = (MOUNTS[g.mount] || {}).hang;
-  return { on: false, dim: 80, color: 'white', color2: 'blue', pos: hang ? DEFAULT_POS.hang : DEFAULT_POS.floor, zoom: 40, fx: { type: 'none', rate: 4, phase: 'sync', size: 50 } };
+  const hang = groupHang(g);
+  return { on: false, dim: 80, color: 'white', color2: 'blue', pos: g.posSet === 'air' ? 'skyFan' : hang ? DEFAULT_POS.hang : DEFAULT_POS.floor, zoom: 40, fx: { type: 'none', rate: 4, phase: 'sync', size: 50 } };
 }
 export function ensureLook(sec, rig) {
   sec.look = sec.look || {};
@@ -267,6 +275,6 @@ export function stateAt(compiled, fixtures, t, beat0 = 0) {
 }
 
 export function beamAngle(fx, zoom) {
-  const r = FIXTURE_TYPES[fx.type]?.beam || [10, 10];
+  const r = fx.beam || FIXTURE_TYPES[fx.type]?.beam || [10, 10];
   return r[0] + (r[1] - r[0]) * (zoom ?? 40) / 100;
 }

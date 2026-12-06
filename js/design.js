@@ -1,6 +1,7 @@
 // 自動建議（給起始草稿，使用者再改）與硬規則檢查
 import { MOUNTS, FIXTURE_TYPES, RULES, POSITIONS } from './library.js';
-import { compile, buildFixtures, stateAt, ensureLook, isMover, posFamily, posDir, rotateDir } from './engine.js';
+import { compile, buildFixtures, stateAt, ensureLook, isMover, posFamily, posDir, rotateDir, groupHang, positionsFor } from './engine.js';
+import { rayHitsAudience, rayLandsOnStage, frame } from './venue.js';
 
 export const PALETTES = [
   { id: 'warmgold', name: '暖金', p: 'amber', s: 'warm', a: 'blue' },
@@ -36,10 +37,12 @@ function recipe(type, fast) {
   return R[type] || R['主歌'];
 }
 function roleOf(g) {
-  const m = MOUNTS[g.mount] || {};
-  if (g.type === 'beam') return m.hang ? 'beam' : 'floorBeam';
-  if (g.type === 'spot') return m.hang ? 'spot' : 'floorBeam';
-  if (g.type === 'wash' || g.type === 'par') return m.hang ? 'wash' : 'bar';
+  if (g.role) return g.role;
+  const hang = groupHang(g);
+  if (g.posSet === 'air') return 'beam';
+  if (g.type === 'beam') return hang ? 'beam' : 'floorBeam';
+  if (g.type === 'spot') return hang ? 'spot' : 'floorBeam';
+  if (g.type === 'wash' || g.type === 'par') return hang ? 'wash' : 'bar';
   if (g.type === 'bar') return 'bar';
   return g.type; // blinder / strobe
 }
@@ -58,10 +61,10 @@ export function suggestSection(project, sec, k) {
     if (g.type === 'blinder' || g.type === 'strobe') { L.on = false; continue; }
     if (!spec) { L.on = false; continue; }
     const [k1, pos, c, fx] = spec;
-    L.on = true; L.dim = Math.round(Math.min(100, 100 * k1 * (role === 'wash' ? 1 : e)) / 5) * 5;
+    L.on = true; L.dim = Math.round(Math.min(g.pref?.dimMax ?? 100, 100 * k1 * (role === 'wash' ? 1 : e)) / 5) * 5;
     L.color = role === 'wash' && c === 's' ? (pal.p === 'white' ? 'warm' : 'warm') : col(c);
-    if (pos && isMover(g)) L.pos = (POSITIONS[pos] && (POSITIONS[pos].for === 'any' || MOUNTS[g.mount]?.hang)) ? pos : (MOUNTS[g.mount]?.hang ? 'center' : 'skyFan');
-    L.zoom = g.type === 'wash' ? 60 : g.type === 'spot' ? 25 : 10;
+    if (pos && isMover(g)) { const ok = positionsFor(g), want = (role === 'wash' && g.pref?.pos) || pos; L.pos = ok.includes(want) ? want : ok.includes('center') ? 'center' : 'skyFan'; }
+    L.zoom = g.pref?.zoom ?? (g.type === 'wash' ? 60 : g.type === 'spot' ? 25 : 10);
     if (fx) { L.fx = { type: fx.type, rate: fx.rate, phase: fx.phase, size: fx.size }; if (fx.c2) L.color2 = col(fx.c2); }
     else L.fx = { type: 'none', rate: 4, phase: 'sync', size: 50 };
   }
@@ -77,14 +80,12 @@ function PALETTE(project) {
 export function suggestAll(project) { project.sections.forEach((s, k) => suggestSection(project, s, k)); }
 
 // ---------- 硬規則檢查 ----------
-const AUD_Z = 4.9; // 觀眾區起點（台口外）
 function hitsAudience(fx, dir) {
   if (fx.type === 'blinder') return false;
-  // 光束射線：往下時算打到 1.7m 高的位置；往上且朝觀眾就算掃到觀眾／二樓
-  const [dx, dy, dz] = dir;
-  if (dy < -0.02) { const s = (1.7 - fx.y) / dy; if (s > 0) { const z = fx.z + dz * s, x = fx.x + dx * s; return z > AUD_Z && Math.abs(x) < 14; } return false; }
-  if (dz > 0.25 && fx.z > -1) return true;
-  if (dz > 0.45) return true;
+  if (rayHitsAudience([fx.x, fx.y, fx.z], dir)) return true;
+  const F = frame();
+  if (dir[2] > 0.45 && dir[1] > -0.2) return true;            // 明顯朝觀眾方向打（會直射眼睛）
+  if (dir[2] > 0.25 && dir[1] > 0 && fx.z > F.zCenter + 1) return true;
   return false;
 }
 function weightedLevel(project, fixtures, states) {
@@ -121,6 +122,12 @@ export function checkRules(project, compiled = compile(project)) {
       const ex = s.fx && ['circle', 'panSway', 'tiltSway'].includes(s.fx.type) ? [[35, 0], [-35, 0], [0, 35], [0, -35]].map(([a, b]) => rotateDir(d, a * (s.fx.size || 50) / 100 * (s.fx.type === 'tiltSway' ? 0 : 1.3), b * (s.fx.size || 50) / 100 * (s.fx.type === 'panSway' ? 0 : 1))) : [];
       if ([d, ...ex].some(v => hitsAudience(fx, v))) bad.add(groupById[fx.gid].name);
     });
+    const onStage = new Set();
+    fixtures.forEach(fx => {
+      const g = groupById[fx.gid], s = c.st[fx.gid]; if (!g?.noStage || !s || s.dim <= 0 || !s.pos) return;
+      if (rayLandsOnStage([fx.x, fx.y, fx.z], posDir(s.pos, fx))) onStage.add(g.name);
+    });
+    if (onStage.size) add('error', c.t, `Cue ${c.no}「${c.name}」：${[...onStage].join('、')} 落點在舞台上（這組燈現場照不到舞台，只能往空中或橫切）`, c.secIdx);
     if (bad.size) add('error', c.t, `Cue ${c.no}「${c.name}」：${[...bad].join('、')} 的光束會打到觀眾${c.st && Object.values(c.st).some(s => s.fx) ? '（含效果擺動範圍）' : ''}`, c.secIdx);
     // 4. 亮著換位置
     if (i > 0 && c.kind === 'main') {
@@ -145,7 +152,7 @@ export function checkRules(project, compiled = compile(project)) {
   if (songColors.size > 5) add('warn', 0, `整首歌用了 ${songColors.size} 種主色，建議收斂成一個色彩方案（主色＋副色＋點綴色）`, 0);
   // 6. 地排往上打擋背景 LED
   if (project.stage?.ledWall) {
-    const floorSky = sections.filter(s => rig.some(g => isMover(g) && !MOUNTS[g.mount]?.hang && s.look?.[g.id]?.on && posFamily(s.look[g.id].pos) === 'sky'));
+    const floorSky = sections.filter(s => rig.some(g => isMover(g) && !groupHang(g) && s.look?.[g.id]?.on && posFamily(s.look[g.id].pos) === 'sky'));
     if (floorSky.length > Math.max(2, sections.length * 0.5)) add('info', floorSky[0].start, `地排光束往上打的段落有 ${floorSky.length} 段，會擋到背景 LED 畫面；建議只留在副歌／高潮`, project.sections.indexOf(floorSky[0]));
   }
   // 7. 轉場近全黑

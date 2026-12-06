@@ -209,3 +209,14 @@ pre.code { background: #0a0b0f; border: 1px solid var(--line); border-radius: 8p
 .chk2 { display: inline-flex; gap: 4px; align-items: center; font-size: 12.5px; color: var(--dim); cursor: pointer; }
 code { font: 12px var(--mono); background: #0a0b0f; padding: 1px 5px; border-radius: 4px; color: #ffd27a; }
 [hidden] { display: none !important; }
+
+.ledrow { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--dim); margin: 4px 0 8px; } .ledrow select { flex: 1; min-width: 0; }
+.cliplist { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 3px; max-height: 110px; overflow: auto; }
+.cliplist li { display: flex; gap: 6px; align-items: center; font-size: 12px; padding: 3px 6px; background: #151821; border-radius: 6px; }
+.cliplist li span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .cliplist li button { background: none; border: 0; color: var(--faint); cursor: pointer; }
+.venues { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; margin: 6px 0 12px; }
+.venues .v { border: 1px solid var(--line2); border-radius: 9px; padding: 10px 12px; cursor: pointer; background: #10131a; }
+.venues .v.on { border-color: var(--acc); box-shadow: 0 0 0 1px var(--acc) inset; } .venues .v small { display: block; color: var(--faint); margin-top: 3px; }
+.imp { border: 1px dashed var(--line2); border-radius: 9px; padding: 10px 12px; } .imp h5 { margin: 0 0 8px; font-size: 13px; }
+.imp .r { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; font-size: 12.5px; color: var(--dim); }
+.imp .r input[type=number] { width: 84px; }

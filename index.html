@@ -20,11 +20,11 @@
 <body>
 <header class="top">
   <div class="brand"><svg viewBox="0 0 64 64" width="22" height="22"><path d="M32 6 12 58h40z" fill="#ffb020" opacity=".85"/><circle cx="32" cy="8" r="6" fill="#fff"/></svg>
-    <b>MA3 燈 Cue 工作台</b><span class="ver">v1.0</span></div>
+    <b>MA3 燈 Cue 工作台</b><span class="ver">v1.1</span></div>
   <div class="songname" id="songName">尚未載入歌曲</div>
   <nav class="actions">
     <button id="btnOpen" class="btn">🎵 開啟歌曲</button>
-    <button id="btnRig" class="btn">💡 燈具與對應</button>
+    <button id="btnRig" class="btn">💡 場館與燈具</button>
     <button id="btnAuto" class="btn" disabled>✨ 自動配燈</button>
     <button id="btnRules" class="btn" disabled>🛡 規則檢查 <span class="badge" id="ruleBadge">0</span></button>
     <button id="btnExport" class="btn primary" disabled>⬇ 匯出 MA3</button>
@@ -50,6 +50,12 @@
       <h3>色彩方案 <small>自動配燈用</small></h3>
       <div class="palettes" id="palettes"></div>
     </section>
+    <section class="card" id="ledCard" hidden>
+      <h3>LED 畫面 <small>背景螢幕</small></h3>
+      <div class="ledrow"><span>全曲預設</span><select id="ledDef"></select></div>
+      <ul class="cliplist" id="ledClips"></ul>
+      <button class="btn sm" id="btnLedAdd">＋ 匯入 VJ／影片／圖片</button>
+    </section>
     <section class="card grow" id="sectionsCard" hidden>
       <h3>段落 <small id="secCount"></small></h3>
       <ol class="seclist" id="secList"></ol>
@@ -70,9 +76,9 @@
       <div class="drop" id="drop">
         <div class="drop-inner">
           <div class="big">把歌曲拖進來</div>
-          <div class="sub">MP3／WAV／M4A／FLAC… 或</div>
+          <div class="sub">MP3／WAV／M4A… 或 MP4／MOV 影片（會自動抓出音樂，影片放到 LED） 或</div>
           <div class="row"><button class="btn primary" id="btnPick">選擇檔案</button><button class="btn" id="btnDemo">先用示範歌曲試試</button></div>
-          <div class="url"><input id="urlIn" placeholder="或貼上音訊檔網址（https://…/song.mp3）"><button class="btn" id="btnUrl">載入</button></div>
+          <div class="url"><input id="urlIn" placeholder="或貼上音訊／影片檔網址（https://…/song.mp3）"><button class="btn" id="btnUrl">載入</button></div>
           <div class="tiny">檔案只在你的瀏覽器裡分析，不會上傳到任何伺服器。</div>
         </div>
       </div>
@@ -99,7 +105,8 @@
   </footer>
 </main>
 
-<input type="file" id="fileIn" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg" hidden>
+<input type="file" id="fileIn" accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.mp4,.mov,.m4v,.webm" hidden>
+<input type="file" id="ledIn" accept="video/*,image/*,.mp4,.mov,.m4v,.webm,.jpg,.jpeg,.png,.gif" multiple hidden>
 <input type="file" id="projIn" accept=".json,application/json" hidden>
 <audio id="audio" preload="auto"></audio>
 <div class="modal" id="modal" hidden><div class="modal-box" id="modalBox"></div></div>
