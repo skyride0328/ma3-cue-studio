@@ -816,12 +816,15 @@ document.addEventListener('keydown', e => {
 (async function boot() {
   let p = null;
   try { const raw = localStorage.getItem(LS); if (raw) { const o = JSON.parse(raw); if (o?.song?.duration && o.sections?.length) p = o; } } catch (e) { console.warn(e); }
-  if (p) { p.venueId = p.venueId || 'generic'; p.led = p.led || { def: 'auto', clips: [] }; }
+  // v1.0 的專案沒有場館 → 改用內建美河堂，燈具群組換成美河堂實際燈具並重新自動配燈
+  const migrate = p && !p.venueId;
+  if (p) { p.venueId = p.venueId || 'meihe'; p.led = p.led || { def: 'auto', clips: [] }; }
   frame();
   progress(0.3, '載入場館 3D…');
   await useVenue(p ? p.venueId : 'meihe', p?.customVenue);
   progress(null);
   if (p) {
+    if (migrate) { p.rig = clone(venue().rig); p.sections.forEach(s => { s.look = {}; ensureLook(s, p.rig); }); suggestAll(p); toast('已改用美河堂 3D 與實際燈具，並重新自動配燈', 5000); }
     S.project = p; S.sel = 0; $('#drop').classList.add('hide'); enableUI(); stage.setLedWall(p.stage?.ledWall);
     for (const c of p.led.clips || []) { const rec = await idbGet('clip:' + c.id); if (rec?.blob) led.addClip(c.id, c.name, URL.createObjectURL(rec.blob), c.kind); }
     S.hadAudio = false; const a = await loadAudioBlob(); if (a?.blob) setAudio(a.blob, a.name); else toast('已還原上次的專案；要播放請重新開啟歌曲檔', 4000);
