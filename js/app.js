@@ -267,14 +267,14 @@ function shortSel(g) {
   return v.replace(/^Group\s+/, 'G').replace(/^Fixture\s+/, 'F').replace(/\s*Thru\s*/g, '–').replace(/\s*\+\s*/g, ',');
 }
 function ledName(v) {
-  if (!v || v === 'auto') return led.hasSongVideo() ? '歌曲影片' : '內建光暈';
+  if (!v || v === 'auto') return led.hasSongVideo() ? '歌曲影片' : '不亮';
   if (v === 'song') return '歌曲影片'; if (v === 'none') return '關閉';
   if (LED_GENS[v]) return LED_GENS[v].replace('內建：', '');
   const c = S.project?.led?.clips?.find(c => 'clip:' + c.id === v); return c ? c.name : v;
 }
 function ledOptions(cur, inherit) {
   const p = S.project, o = [];
-  if (inherit) o.push(['', `跟全曲預設（${ledName(p.led?.def)}）`]); else o.push(['auto', '自動（有歌曲影片就放影片）']);
+  if (inherit) o.push(['', `跟全曲預設（${ledName(p.led?.def)}）`]); else o.push(['auto', '自動（影片就播畫面，純音檔就不亮）']);
   if (led.hasSongVideo() || cur === 'song') o.push(['song', '歌曲影片（跟音樂同步）']);
   for (const [k, n] of Object.entries(LED_GENS)) o.push([k, n]);
   for (const c of p.led?.clips || []) o.push(['clip:' + c.id, (c.kind === 'image' ? '圖片：' : 'VJ：') + c.name]);
@@ -752,7 +752,7 @@ function helpModal() {
   <h4>2. 修正分析結果</h4><p>BPM 可一鍵改成倍速／半速；拍號可切換。段落可以在時間軸上拖邊界（自動對齊小節，按住 Option 對齊拍）、用「✂ 在播放頭切開」「⊕ 與下一段合併」，也可在右側改名稱和類型。</p>
   <h4>3. 設定每段燈光</h4><p>右側每一組燈可以開關、調亮度、選顏色、選位置畫面（圖示就是光束形狀）、Zoom、效果（呼吸、追逐、脈衝、頻閃、畫圓、左右擺、上下擺、雙色交替、彩虹），效果的週期跟 BPM 同步，相位可選同步／流動／對稱／奇偶。</p>
   <p>「套用到全部副歌」可以一次把設定複製到同類型段落；「自動配燈」會依段落類型、能量和色彩方案給你一份草稿。</p>
-  <h4>LED 畫面</h4><p>左欄「LED 畫面」可以匯入 VJ 片段、影片或圖片，選全曲預設；每一段也能在右側「LED 畫面」單獨指定。沒有素材時有內建的跟拍動態畫面（光暈、色帶、流光、十字架光暈），顏色跟著色彩方案。</p>
+  <h4>LED 畫面</h4><p>左欄「LED 畫面」可以匯入 VJ 片段、影片或圖片，選全曲預設；每一段也能在右側「LED 畫面」單獨指定。放純音檔時 LED 預設不亮；想要畫面可以匯入素材，或選內建的跟拍動態畫面（光暈、色帶、流光、十字架光暈，顏色跟著色彩方案）。</p>
   <h4>4. 3D 預覽與規則檢查</h4><p>播放時 3D 舞台會照 Cue 跑，和匯出的內容是同一份計算。「規則檢查」會抓：開頭全暗、結尾沒收、打到觀眾、亮著換位置、顏色太多、換場全黑等問題。</p>
   <p>燈在暗的時候會自動「預先換到下一段的位置／顏色」（Move in Dark）；亮著要換到很不一樣的位置（例如天空↔舞台）時，會自動插入「暗中換位」Cue。</p>
   <h4>5. 匯出到 MA3</h4><ol><li>先到「💡 燈具與對應」確認 MA3 選燈（美河堂已填好 Fixture 號碼）、填 Color／Position Preset 編號</li><li>按「⬇ 匯出 MA3」下載外掛 .zip</li><li>把 .xml 和 .lua 放進 <code>gma3_library/datapools/plugins/</code>，在 Plugin 池 Import 後執行</li></ol>

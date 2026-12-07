@@ -43,9 +43,10 @@ export class LedContent {
   }
   removeClip(id) { const c = this.clips.get(id); if (!c) return; if (c.kind !== 'image') c.el.pause(); c.tex.dispose(); URL.revokeObjectURL(c.url); this.clips.delete(id); }
   resolve(src) {
-    if (!src || src === 'auto') return this.song ? 'song' : 'gen:glow';
-    if (src === 'song' && !this.song) return 'gen:glow';
-    if (src.startsWith('clip:') && !this.clips.has(src.slice(5))) return 'gen:glow';
+    // 純音檔（沒有歌曲影片）時，自動＝不亮；指定的影片／片段不存在也不亮
+    if (!src || src === 'auto') return this.song ? 'song' : 'none';
+    if (src === 'song' && !this.song) return 'none';
+    if (src.startsWith('clip:') && !this.clips.has(src.slice(5))) return 'none';
     return src;
   }
   // 每一格呼叫：回傳 { tex, aspect, color }
