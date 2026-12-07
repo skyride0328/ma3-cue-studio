@@ -64,7 +64,7 @@ export function suggestSection(project, sec, k) {
     L.on = true; L.dim = Math.round(Math.min(g.pref?.dimMax ?? 100, 100 * k1 * (role === 'wash' ? 1 : e)) / 5) * 5;
     L.color = role === 'wash' && c === 's' ? (pal.p === 'white' ? 'warm' : 'warm') : col(c);
     if (pos && isMover(g)) { const ok = positionsFor(g), want = (role === 'wash' && g.pref?.pos) || pos; L.pos = ok.includes(want) ? want : ok.includes('center') ? 'center' : 'skyFan'; }
-    L.zoom = g.pref?.zoom ?? (g.type === 'wash' ? 60 : g.type === 'spot' ? 25 : 10);
+    L.zoom = g.pref?.zoom ?? (g.type === 'wash' ? 60 : g.type === 'spot' ? 25 : 3);
     if (fx) { L.fx = { type: fx.type, rate: fx.rate, phase: fx.phase, size: fx.size }; if (fx.c2) L.color2 = col(fx.c2); }
     else L.fx = { type: 'none', rate: 4, phase: 'sync', size: 50 };
   }

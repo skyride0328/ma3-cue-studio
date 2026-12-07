@@ -1,6 +1,6 @@
 import { FIXTURE_TYPES, MOUNTS, DEFAULT_RIG, COLORS, colorById, POSITIONS, EFFECTS, RATES, PHASES, SECTION_TYPES, TYPE_COLORS } from './library.js';
 import { buildFixtures, compile, stateAt, ensureLook, emptyGroupLook, positionsFor, isMover, posDir, fixedDir, cueIndexAt, guessEnd, groupHang, posInfo, syncMA } from './engine.js';
-import { parseMA3Export, fixtureFromMA, presets as maPresets } from './ma3.js';
+import { parseMA3Export, fixtureFromMA, applyPhot, presets as maPresets } from './ma3.js';
 import { venue, setVenue, loadBuiltinVenue, GENERIC, GENERIC_FRAME, BUILTIN_VENUES, parseFixtureTable, rigFromTable, guessFrame, completeVenue } from './venue.js';
 import { LedContent, LED_GENS } from './led.js';
 import { PALETTES, autoPalette, suggestAll, suggestSection, checkRules } from './design.js';
@@ -627,6 +627,7 @@ function rigModal() {
           const E = parseMA3Export(text); imp.rig = rigFromTable(E.fixtures);
           const by = new Map(E.fixtures.map(r => [r.fid, r]));
           imp.rig.forEach(g => { const statik = ['bar', 'blinder', 'par', 'strobe'].includes(g.type); g.fixtures = g.fixtures.map(fx => { const o = fixtureFromMA(by.get(fx.fid), E.kin); if (statik) delete o.ma; return o; }); });
+          applyPhot(imp.rig, E);
           imp.maKin = E.kin; imp.presets = E.presets;
         } else imp.rig = rigFromTable(parseFixtureTable(text));
         imp.tableName = f.name; if (!imp.rig.length) toast('燈位表裡沒有可用的燈具（要有 FID 和 X、Y、Z）', 5000); refit();
@@ -635,7 +636,7 @@ function rigModal() {
     });
     if (t.dataset.plugin) {
       e.preventDefault(); const f = await patchExportPlugin();
-      const howto = '1. 把 CueStudio_Export.xml 和 CueStudio_Export.lua 放進 gma3_library/datapools/plugins/\n2. MA3 指令列：Import Plugin Library "CueStudio_Export.xml" At Plugin 空的號碼，然後按那格執行\n3. 會在同一個 plugins 資料夾產生 MA3_CueStudio_Export.txt（只讀取 Patch 與 Preset，不改 show）\n   內容：每盞燈的位置與角度、燈型 Pan/Tilt 軸幾何、Pan/Tilt Offset、所有 Position Preset 的實際數值\n4. 回到工具：\n   ‧同一個場館要更新 → 「場館、燈具與 MA3 對應」→「位置」分頁 → 從 MA3 匯入\n   ‧新場館 → 「場館」分頁 → 匯入其他場館 → ② 燈位表 選這個檔\n';
+      const howto = '1. 把 CueStudio_Export.xml 和 CueStudio_Export.lua 放進 gma3_library/datapools/plugins/\n2. MA3 指令列：Import Plugin Library "CueStudio_Export.xml" At Plugin 空的號碼，然後按那格執行\n3. 會在同一個 plugins 資料夾產生 MA3_CueStudio_Export.txt（只讀取 Patch 與 Preset，不改 show）\n   內容：每盞燈的位置與角度、燈型 Pan/Tilt 軸幾何、Pan/Tilt Offset、所有 Position Preset 的實際數值、燈型光學資料（3D 亮度、光束角、Zoom 範圍）\n4. 回到工具：\n   ‧同一個場館要更新 → 「場館、燈具與 MA3 對應」→「位置」分頁 → 從 MA3 匯入\n   ‧新場館 → 「場館」分頁 → 匯入其他場館 → ② 燈位表 選這個檔\n';
       if (window.JSZip) { const z = new JSZip(); z.file('CueStudio_Export.xml', f.xml); z.file('CueStudio_Export.lua', f.lua); z.file('說明.txt', howto); download('MA3匯出外掛_燈位與Preset.zip', await z.generateAsync({ type: 'blob' })); }
       else { download('CueStudio_Export.lua', f.lua, 'text/plain'); download('CueStudio_Export.xml', f.xml, 'text/xml'); }
     }
@@ -659,9 +660,10 @@ function rigModal() {
           if (!g.fixtures) continue; const statik = ['bar', 'blinder', 'par', 'strobe'].includes(g.type);
           g.fixtures = g.fixtures.map(fx => { const r = by.get(fx.fid); if (!r) return fx; inRig.add(fx.fid); upd++; const o = fixtureFromMA(r, E.kin); if (statik) delete o.ma; return o; });
         }
+        const nph = applyPhot(rig, E);
         maImp.presets = E.presets; maImp.kin = E.kin; maImp.source = `${f.name}（${E.show?.date || ''}）`;
         const extra = E.fixtures.filter(r => !inRig.has(r.fid) && r.kin).length;
-        draw(); toast(`已讀到 ${E.presets.length} 個 Position Preset，更新 ${upd} 盞燈的位置與 Pan/Tilt 幾何` + (extra ? `（show 裡另有 ${extra} 盞搖頭燈不在目前燈組）` : '') + '，按「套用」生效', 6000);
+        draw(); toast(`已讀到 ${E.presets.length} 個 Position Preset，更新 ${upd} 盞燈的位置與 Pan/Tilt 幾何` + (nph ? `、${nph} 組燈的亮度與光束角` : '') + (extra ? `（show 裡另有 ${extra} 盞搖頭燈不在目前燈組）` : '') + '，按「套用」生效', 6000);
       } catch (err) { toast('讀不到這個檔：' + err.message, 6000); }
     });
     if (t.dataset.add) { collect(); const n = rig.length + 1; rig.push({ id: 'g' + uid(), name: '新燈組 ' + n, type: 'par', count: 6, mount: 'mid', sel: '' }); draw(); }
@@ -846,8 +848,9 @@ document.addEventListener('keydown', e => {
     else if (p.venueId !== 'custom' && venue().version && p.venueVer !== venue().version) {
       // 內建場館更新（例如美河堂 v7）：燈組設定與每段燈光保留，只換成新的實際燈位與 MA3 運動參數
       const V = new Map(venue().rig.map(g => [g.id, g])); let n = 0;
-      p.rig.forEach(g => { const v = V.get(g.id); if (v?.fixtures && g.fixtures) { g.fixtures = clone(v.fixtures); g.count = v.count; n++; } });
-      if (n) toast(`「${venue().name}」已更新為 ${venue().version}：燈位與 MA3 Pan/Tilt 幾何換成最新，你的燈光設定都保留`, 6000);
+      p.rig.forEach(g => { const v = V.get(g.id); if (v?.fixtures && g.fixtures) { g.fixtures = clone(v.fixtures); g.count = v.count;
+        for (const k of ['lum', 'soft', 'bf', 'beam', 'cct', 'phSrc']) { if (v[k] !== undefined) g[k] = clone(v[k]); } delete g.k; n++; } });
+      if (n) toast(`「${venue().name}」已更新為 ${venue().version}：燈位、MA3 Pan/Tilt 幾何與各燈亮度／光束角換成最新，你的燈光設定都保留`, 6000);
     }
     p.venueVer = venue().version;
     S.project = p; S.sel = 0; $('#drop').classList.add('hide'); enableUI(); stage.setLedWall(p.stage?.ledWall);

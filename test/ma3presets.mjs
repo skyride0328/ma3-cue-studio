@@ -41,4 +41,16 @@ ok(Math.hypot(...dC.map((v, i) => v - d24[i])) < 1e-9, '3D：「集中中央」�
 // 效果在 Pan/Tilt 上
 const st = stateAt(c, F, 5); const d5 = st.find((s, i) => F[i].fid === 1).dir, d0 = posDir('ma:2.1', f1);
 ok(Math.hypot(...d5.map((v, i) => v - d0[i])) > 0.01, '畫圓效果在 Pan/Tilt 上擺動');
+// 燈型光學資料（#PHOT）：亮度比例、Zoom 範圍、柔邊都來自 show
+{
+  const { parseMA3Export: P2, applyPhot } = await import('../js/ma3.js');
+  const fs2 = await import('fs');
+  const E2 = P2(fs2.readFileSync(new URL('../tools/data/meihe_20261126_MA3_CueStudio_Export.txt', import.meta.url), 'utf8'));
+  ok(Object.keys(E2.phot).length >= 9, `讀到 ${Object.keys(E2.phot).length} 種燈型的光學資料`);
+  const R2 = [{ id: 'a', type: 'spot', fixtures: [{ fid: 1 }] }, { id: 'q', type: 'wash', fixtures: [{ fid: 101 }] }, { id: 'lp', type: 'blinder', fixtures: [{ fid: 601 }] }, { id: 'r', type: 'beam', fixtures: [{ fid: 801 }] }];
+  ok(applyPhot(R2, E2) === 4, '四組燈都套到光學資料（含光束放在燈型最上層的 LP2304）');
+  ok(Math.abs(R2[1].lum / R2[0].lum - 16150 / 13000) < 0.01, 'Q4／A5 亮度比 = show 裡的 16150／13000');
+  ok(R2[0].beam[0] === 6.5 && R2[0].beam[1] === 54 && R2[1].beam[1] === 60 && R2[3].beam[0] === 2, 'Zoom 範圍來自燈型（A5 6.5–54、Q4 4–60、20R 2–46）');
+  ok(R2[1].soft > 0.5 && R2[0].soft < 0.3 && R2[1].bf === 0.5, 'Wash 柔邊、Spot 硬邊，Q4 光束角／Field 角 = 0.5');
+}
 console.log(bad ? `${bad} 項失敗` : '全部通過'); process.exit(bad ? 1 : 0);

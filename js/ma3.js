@@ -118,9 +118,9 @@ export function parseMA3Export(text) {
   const head = lines[0].split('\t').map(s => s.trim().toLowerCase());
   const col = n => head.indexOf(n.toLowerCase());
   const C = { fid: col('FID'), name: col('Name'), ft: col('FixtureType'), x: col('X'), y: col('Y'), z: col('Z'), rx: col('RotX'), ry: col('RotY'), rz: col('RotZ'),
-    mode: col('Mode'), op: col('OffsetPan'), ot: col('OffsetTilt'), ip: col('Inv3DPan'), it: col('Inv3DTilt'), kin: col('Kin') };
+    mode: col('Mode'), op: col('OffsetPan'), ot: col('OffsetTilt'), ip: col('Inv3DPan'), it: col('Inv3DTilt'), kin: col('Kin'), ph: col('Phot') };
   if (C.fid < 0 || C.x < 0 || C.kin < 0) throw new Error('不是燈 Cue 工作台外掛匯出的檔案（缺 FID／X／Kin 欄）');
-  const fixtures = [], kin = {}, presets = [], byNo = {}; let show = null;
+  const fixtures = [], kin = {}, presets = [], byNo = {}, phot = {}; let show = null;
   const n = v => { const x = parseFloat(v); return Number.isFinite(x) ? x : 0; };
   const yes = v => /^(yes|true|1|on)$/i.test((v || '').trim());
   for (const l of lines.slice(1)) {
@@ -129,16 +129,20 @@ export function parseMA3Export(text) {
     if (v[0] === '#KIN') {
       const a = v.slice(3).map(n);
       kin[v[1]] = { name: v[2], pan: [a[0], a[1]], tilt: [a[2], a[3]], R1: a.slice(4, 13), t1: a.slice(13, 16), R2: a.slice(16, 25), t2: a.slice(25, 28), c: a.slice(28, 31) };
+    } else if (v[0] === '#PHOT') {
+      const zf = parseFloat(v[11]), zt = parseFloat(v[12]);
+      phot[v[1]] = { ft: v[2], mode: v[3], lum: n(v[4]), n: n(v[5]), beam: n(v[6]), field: n(v[7]), type: (v[8] || '').trim(), cct: n(v[9]), r: n(v[10]),
+        zoom: Number.isFinite(zf) && Number.isFinite(zt) && zt > zf ? [zf, zt] : null, dimMax: n(v[13]) };
     } else if (v[0] === '#PRESET') { byNo[v[1]] = { no: v[1], name: v[2] || v[1], v: {} }; presets.push(byNo[v[1]]); }
     else if (v[0] === '#PV') { const p = byNo[v[1]]; if (p && v[3] !== '' && v[4] !== '') p.v[+v[2]] = [n(v[3]), n(v[4])]; }
     else if (v[0] === '#SHOW') show = { name: v[1], date: v[2] };
     else if (!v[0].startsWith('#')) {
       const fid = parseInt(v[C.fid], 10); if (!Number.isFinite(fid)) continue;
       fixtures.push({ fid, name: v[C.name] || '', type: v[C.ft] || '', X: n(v[C.x]), Y: n(v[C.y]), Z: n(v[C.z]), rx: n(v[C.rx]), ry: n(v[C.ry]), rz: n(v[C.rz]),
-        mode: v[C.mode] || '', op: n(v[C.op]), ot: n(v[C.ot]), ip: yes(v[C.ip]), it: yes(v[C.it]), kin: v[C.kin] || '' });
+        mode: v[C.mode] || '', op: n(v[C.op]), ot: n(v[C.ot]), ip: yes(v[C.ip]), it: yes(v[C.it]), kin: v[C.kin] || '', ph: C.ph >= 0 ? (v[C.ph] || '').trim() : '' });
     }
   }
-  return { fixtures, kin, presets: presets.filter(p => Object.keys(p.v).length), show };
+  return { fixtures, kin, phot, presets: presets.filter(p => Object.keys(p.v).length), show };
 }
 // 外掛的燈 → 網頁燈具（搖頭燈帶運動參數；位置＝樞紐點）
 const r3 = v => Math.round(v * 1000) / 1000;
@@ -154,4 +158,29 @@ export function fixtureFromMA(r, kin) {
     o.aim = toWeb(d).map(r3);
   }
   return o;
+}
+
+// 燈型光學資料 → 燈組的 3D 參數：相對亮度 lum（以 show 裡搖頭燈的中位數 = 1）、柔邊 soft、光束角／Field 角比 bf、Zoom 範圍 beam
+// MA3 3D 的光束亮度＝燈型所有 Beam 的 LuminousIntensity 加總 × Dimmer 物理上限（倍率）
+export function applyPhot(rig, E) {
+  const P = E.phot || {}, byFid = new Map(E.fixtures.map(r => [r.fid, r]));
+  const eff = ph => ph.lum * (ph.dimMax > 0 ? ph.dimMax : 1);
+  const movers = [...new Set(E.fixtures.filter(r => r.kin && P[r.ph]).map(r => r.ph))].map(k => eff(P[k])).filter(x => x > 0).sort((a, b) => a - b);
+  const all = Object.values(P).map(eff).filter(x => x > 0).sort((a, b) => a - b);
+  const pool = movers.length ? movers : all; if (!pool.length) return 0;
+  const ref = pool[pool.length >> 1];
+  let n = 0;
+  for (const g of rig) {
+    const r = (g.fixtures || []).map(f => byFid.get(f.fid)).find(r => r && P[r.ph]); if (!r) continue;
+    const ph = P[r.ph];
+    g.lum = Math.round(eff(ph) / ref * 1000) / 1000;
+    const t = ph.type.toLowerCase();
+    g.soft = t === 'wash' ? 0.9 : t === 'spot' ? 0.15 : t === 'beam' ? 0.05 : t === 'pc' || t === 'fresnel' ? 0.6 : g.soft;
+    if (ph.beam > 1.5 && ph.field > ph.beam * 1.05) g.bf = Math.round(ph.beam / ph.field * 100) / 100;
+    if (ph.zoom) g.beam = ph.zoom.map(x => Math.round(x * 10) / 10);
+    else if (ph.beam > 1.5) g.beam = [Math.round(ph.beam * 10) / 10, Math.round(ph.beam * 10) / 10];
+    g.cct = ph.cct || undefined; g.phSrc = ph.ft;
+    delete g.k; n++;
+  }
+  return n;
 }

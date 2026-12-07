@@ -12,7 +12,7 @@ export const groupHang = g => g.hang ?? (MOUNTS[g.mount] || {}).hang ?? true;
 export function buildFixtures(rig) {
   const out = [];
   for (const g of rig) {
-    const base = { gid: g.id, type: g.type, beam: g.beam, k: g.k };
+    const base = { gid: g.id, type: g.type, beam: g.beam, lum: g.lum, soft: g.soft, bf: g.bf };
     if (g.fixtures?.length) {
       const n = g.fixtures.length;
       g.fixtures.forEach((f, i) => out.push({ ...base, i, n, fid: f.fid, x: f.x, y: f.y, z: f.z, aim: f.aim, ma: f.ma, hang: g.hang ?? f.y > 3, mount: g.mount }));
