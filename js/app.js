@@ -1,5 +1,6 @@
 import { FIXTURE_TYPES, MOUNTS, DEFAULT_RIG, COLORS, colorById, POSITIONS, EFFECTS, RATES, PHASES, SECTION_TYPES, TYPE_COLORS } from './library.js';
-import { buildFixtures, compile, stateAt, ensureLook, emptyGroupLook, positionsFor, isMover, posDir, fixedDir, cueIndexAt, guessEnd, groupHang } from './engine.js';
+import { buildFixtures, compile, stateAt, ensureLook, emptyGroupLook, positionsFor, isMover, posDir, fixedDir, cueIndexAt, guessEnd, groupHang, posInfo, syncMA } from './engine.js';
+import { parseMA3Export, fixtureFromMA, presets as maPresets } from './ma3.js';
 import { venue, setVenue, loadBuiltinVenue, GENERIC, GENERIC_FRAME, BUILTIN_VENUES, parseFixtureTable, rigFromTable, guessFrame, completeVenue } from './venue.js';
 import { LedContent, LED_GENS } from './led.js';
 import { PALETTES, autoPalette, suggestAll, suggestSection, checkRules } from './design.js';
@@ -66,6 +67,7 @@ function commit(full = false) {
   p.led = p.led || { def: 'auto', clips: [] };
   p.sections.forEach(s => ensureLook(s, p.rig));
   S.fixtures = buildFixtures(p.rig);
+  syncMA(p, S.fixtures);
   if (full) stage.setFixtures(S.fixtures);
   S.compiled = compile(p);
   tl.setProject(p); tl.setCues(S.compiled.cues);
@@ -132,6 +134,7 @@ function newProject(res, name) {
     song: { name: name.replace(/\.[^.]+$/, ''), duration: res.duration, bpm: res.bpm, bpmAlts: res.bpmAlts, tempoConf: res.tempoConf, meter: res.meter, key: res.key, genre: res.genre, feel: res.feel,
       beats: res.beats, bars: res.bars, downbeats: res.downbeats, energy: res.energy, energyStep: res.energyStep, peaks: res.peaks, peakStep: res.peakStep },
     venueId: old?.venueId || S.venueId || 'meihe', customVenue: old?.customVenue,
+    venueVer: old ? old.venueVer : venue().version, maPresets: old?.maPresets, maKin: old?.maKin, maSource: old?.maSource,
     rig: old?.rig || clone(venue().rig), mapping: old?.mapping || { colors: {}, positions: {}, effects: {} }, stage: old?.stage || { ledWall: true },
     led: old?.led || { def: 'auto', clips: [] },
     palette: null,
@@ -337,7 +340,8 @@ async function switchVenue(id, custom) {
   progress(null);
   const p = S.project;
   if (p) {
-    p.venueId = id; if (custom) p.customVenue = custom;
+    p.venueId = id; if (custom) p.customVenue = custom; p.venueVer = venue().version;
+    delete p.maPresets; delete p.maKin; delete p.maSource;
     p.rig = clone(venue().rig);
     p.sections.forEach(s => { s.look = {}; ensureLook(s, p.rig); });
     if (p.sections.length) { suggestAll(p); commit(true); }
@@ -345,35 +349,10 @@ async function switchVenue(id, custom) {
   } else { S.fixtures = buildFixtures(venue().rig); stage.setFixtures(S.fixtures); }
   toast(`已切換到「${venue().name}」` + (p?.sections.length ? '，並依新燈具重新自動配燈（⌘Z 可復原）' : ''), 4000);
 }
-function patchExportPlugin() {
-  const lua = `-- MA3 燈 Cue 工作台：把 Patch 裡所有燈具的號碼、燈型與 3D 位置匯出成燈位表（只讀取，不會改 show）
-return function()
-  local function g(x,k) local ok,v=pcall(function() return x:Get(k) end); return ok and tostring(v) or '' end
-  local function gd(x,k) local ok,v=pcall(function() return x:Get(k,Enums.Roles.Display) end); return ok and tostring(v) or '' end
-  local dir
-  for _,t in ipairs({'UserPlugins','Library','Temp'}) do
-    local ok,p=pcall(function() return GetPath(Enums.PathType[t]) end)
-    if ok and p and p~='' then dir=p break end
-  end
-  if not dir then local h=os.getenv('HOME'); if h then dir=h..'/MALightingTechnology/gma3_library/datapools/plugins' end end
-  if not dir then ErrPrintf('CueStudio: 找不到可寫入的資料夾') return end
-  local fn=dir..'/MA3_FixturePositions.txt'
-  local o=io.open(fn,'w'); if not o then ErrPrintf('CueStudio: 無法寫入 '..fn) return end
-  o:write('FID\\tName\\tFixtureType\\tX\\tY\\tZ\\tRotX\\tRotY\\tRotZ\\n')
-  local n=0
-  for _,st in ipairs(Patch().Stages:Children()) do
-    for _,f in ipairs(st.Fixtures:Children()) do
-      if f.fid then
-        o:write(table.concat({tostring(f.fid),tostring(f.name),gd(f,'FixtureType'),g(f,'PosX'),g(f,'PosY'),g(f,'PosZ'),g(f,'RotX'),g(f,'RotY'),g(f,'RotZ')},'\\t')..'\\n'); n=n+1
-      end
-    end
-  end
-  o:close()
-  Printf('CueStudio: 已匯出 '..n..' 盞燈到 '..fn)
-  pcall(MessageBox,{title='燈位已匯出',message=n..' 盞燈\\n'..fn,commands={{value=1,name='OK'}}})
-end
-`;
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<GMA3 DataVersion="2.4.2.2">\n\t<Plugin Name="CueStudio_ExportPositions" Version="1.0.0" Path="">\n\t\t<ComponentLua Name="CueStudio_ExportPositions" FileName="CueStudio_ExportPositions.lua"/>\n\t</Plugin>\n</GMA3>\n`;
+async function patchExportPlugin() {
+  // 跟網頁同一支外掛（plugin/CueStudio_Export.lua）：燈位＋燈型 Pan/Tilt 幾何＋所有 Position Preset，只讀取不改 show
+  const lua = await (await fetch('plugin/CueStudio_Export.lua', { cache: 'no-cache' })).text();
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<GMA3 DataVersion="2.4.2.2">\n\t<Plugin Name="CueStudio_Export" Version="2.0.0" Path="">\n\t\t<ComponentLua Name="CueStudio_Export" FileName="CueStudio_Export.lua"/>\n\t</Plugin>\n</GMA3>\n`;
   return { lua, xml };
 }
 
@@ -382,9 +361,13 @@ function posSVG(key, g) {
   const hang = g ? groupHang(g) : true, n = 5;
   const P = (x, y, z) => [40 + x * 3.6 + z * 0.9, 41 - y * 4.2 + z * 0.9];
   let lines = '';
-  for (let i = 0; i < n; i++) {
-    const fx = { x: -4 + 2 * i, y: hang ? 7.2 : 0.4, z: hang ? -0.8 : -2, i, n, hang, type: g?.type || 'spot' };
-    const d = posDir(key, fx, GENERIC_FRAME); let L = 8; if (d[1] < -0.01) L = Math.min(L, fx.y / -d[1]);
+  // 有實際燈位（含 MA3 運動參數）就取組內 5 盞真的燈算方向，畫面用示意位置
+  const real = (g?.fixtures || []).filter(f => f.ma), mx = Math.max(1, ...real.map(f => Math.abs(f.x)));
+  const pick = real.length ? Array.from({ length: Math.min(n, real.length) }, (_, i) => real[Math.round(i * (real.length - 1) / Math.max(1, Math.min(n, real.length) - 1))]) : null;
+  for (let i = 0; i < (pick ? pick.length : n); i++) {
+    const f = pick?.[i];
+    const fx = { x: f ? (f.x / mx) * 4 : -4 + 2 * i, y: hang ? 7.2 : 0.4, z: hang ? -0.8 : -2, i, n, hang, type: g?.type || 'spot' };
+    const d = f ? posDir(key, { ...f, i, n, hang, type: g.type }) : posDir(key, fx, GENERIC_FRAME); let L = 8; if (d[1] < -0.01) L = Math.min(L, fx.y / -d[1]);
     const [x1, y1] = P(fx.x, fx.y, fx.z), [x2, y2] = P(fx.x + d[0] * L, fx.y + d[1] * L, fx.z + d[2] * L);
     lines += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="url(#bg)" stroke-width="2.2" stroke-linecap="round"/><circle cx="${x1}" cy="${y1}" r="1.8" fill="#fff"/>`;
   }
@@ -435,7 +418,7 @@ function renderInspector() {
       if (T.color) body += `<div><div class="lbl">顏色</div><div class="swatches">${COLORS.map(c => `<button title="${c.name}" style="background:${c.hex}" data-g="${g.id}" data-f="color" data-v="${c.id}" class="${L.color === c.id ? 'on' : ''}"></button>`).join('')}</div></div>`;
       if (T.mover) {
         const ok = positionsFor(g);
-        body += `<div><div class="lbl">位置</div><div class="tiles">${ok.map(k => `<div class="tile ${L.pos === k ? 'on' : ''}" data-g="${g.id}" data-f="pos" data-v="${k}" title="${POSITIONS[k].hint}">${posSVG(k, g)}${POSITIONS[k].name}</div>`).join('')}</div></div>`;
+        body += `<div><div class="lbl">位置</div><div class="tiles">${ok.map(k => { const pi = posInfo(k); return `<div class="tile ${L.pos === k ? 'on' : ''} ${pi.ma ? 'ma' : ''}" data-g="${g.id}" data-f="pos" data-v="${k}" title="${esc(pi.hint)}">${pi.ma ? `<span class="mab">${esc(k.slice(3))}</span>` : ''}${posSVG(k, g)}${esc(pi.name)}</div>`; }).join('')}</div></div>`;
         if (T.zoom) body += `<div class="dimrow"><span>Zoom</span><input type="range" min="0" max="100" step="5" value="${L.zoom}" data-g="${g.id}" data-f="zoom"><b>${L.zoom}</b></div>`;
       }
       body += `<div><div class="lbl">效果</div><div class="tiles">${allowedFx(g).map(k => `<div class="tile ${L.fx?.type === k ? 'on' : ''}" data-g="${g.id}" data-f="fx" data-v="${k}" title="${EFFECTS[k].hint || ''}">${fxSVG(k, L)}${EFFECTS[k].name}</div>`).join('')}</div></div>`;
@@ -565,9 +548,10 @@ $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeM
 
 let rigTab = 'venue';
 function rigModal() {
-  if (!S.project) { S.project = { venueId: S.venueId, rig: clone(venue().rig), mapping: { colors: {}, positions: {}, effects: {} }, stage: { ledWall: true }, led: { def: 'auto', clips: [] }, sections: [], song: { duration: 0, bpm: 120 } }; }
+  if (!S.project) { S.project = { venueId: S.venueId, venueVer: venue().version, rig: clone(venue().rig), mapping: { colors: {}, positions: {}, effects: {} }, stage: { ledWall: true }, led: { def: 'auto', clips: [] }, sections: [], song: { duration: 0, bpm: 120 } }; }
   const p = S.project, rig = clone(p.rig), map = clone(p.mapping || { colors: {}, positions: {}, effects: {} }), stg = clone(p.stage || { ledWall: true });
   const imp = S.imp = S.imp || { name: '我的場館', up: 'y', unit: '1', rig: [], frame: null, bbox: null };
+  const maImp = {};
   const F2 = f => f ? { floor: f.floorY, front: -f.zFront, back: -f.zBack, half: f.halfW, center: -f.zCenter } : { floor: 0, front: 0, back: 8, half: 6, center: 4 };
   const draw = () => {
     const tabs = [['venue', '場館'], ['rig', '燈具'], ['colors', '顏色 → Color Preset'], ['positions', '位置 → Position Preset'], ['effects', '效果 → 你的效果 Preset']];
@@ -584,8 +568,8 @@ function rigModal() {
         <div class="r">① 3D 模型（.glb）<button class="btn sm" data-vf="model">選擇檔案</button><span>${esc(imp.modelName || '未選')}</span>
           上方向 <select id="vUp"><option value="y" ${imp.up === 'y' ? 'selected' : ''}>Y 朝上（glTF 標準）</option><option value="z" ${imp.up === 'z' ? 'selected' : ''}>Z 朝上（MA3／CAD）</option></select>
           單位 <select id="vUnit">${[['1', '公尺'], ['0.01', '公分'], ['0.001', '公釐']].map(([v, n]) => `<option value="${v}" ${imp.unit === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
-        <div class="r">② 燈位表（選填）<button class="btn sm" data-vf="table">選擇檔案</button><span>${imp.tableName ? `${esc(imp.tableName)}：${imp.rig.length} 組／${nfx} 盞` : '未選（沒有就用通用示範燈組）'}</span>
-          <a href="#" data-plugin="1" style="color:var(--acc)">下載 MA3 燈位匯出外掛</a></div>
+        <div class="r">② 燈位表（選填）<button class="btn sm" data-vf="table">選擇檔案</button><span>${imp.tableName ? `${esc(imp.tableName)}：${imp.rig.length} 組／${nfx} 盞${imp.presets ? `、${imp.presets.length} 個 Position Preset（含 MA3 燈型 Pan/Tilt 幾何）` : ''}` : '未選（沒有就用通用示範燈組）'}</span>
+          <a href="#" data-plugin="1" style="color:var(--acc)">下載 MA3 匯出外掛（燈位＋Preset）</a></div>
         <div class="r">③ 舞台範圍（MA3 座標，公尺；選了檔案會自動估計）</div>
         <div class="r">舞台面高度 Z <input id="fFloor" type="number" step="0.1" value="${ff.floor}"> 台口 Y <input id="fFront" type="number" step="0.1" value="${ff.front}"> 舞台後緣 Y <input id="fBack" type="number" step="0.1" value="${ff.back}"> 半寬 X <input id="fHalf" type="number" step="0.1" value="${ff.half}"> 表演中心 Y <input id="fCenter" type="number" step="0.1" value="${ff.center}"></div>
         <div class="r"><button class="btn primary sm" data-vbuild="1" ${imp.modelFile ? '' : 'disabled'}>建立並切換到這個場館</button><small>3D 模型名稱含「LED」「Screen」的物件會當成 LED 螢幕播畫面；名稱含「Ceiling」的天花板在俯視時自動隱藏。</small></div>
@@ -602,8 +586,17 @@ function rigModal() {
       </tbody></table><div style="margin-top:10px"><button class="btn sm" data-add="1">＋ 新增一組燈</button></div>`;
     if (rigTab === 'colors') body = `<div class="note">填你 show 裡 <b>Color Preset 編號</b>（例如 <b>4.3</b>）。<br>空白＝直接下 ColorRGB 數值（RGB 混色燈可用；只有色輪的燈一定要填 Preset）。</div>
       <div class="mapcols">${COLORS.map(c => `<div class="maprow"><span style="display:block;width:40px;height:22px;border-radius:5px;background:${c.hex}"></span><span>${c.name}</span><input data-map="colors" data-key="${c.id}" placeholder="RGB 直接下" value="${esc(map.colors?.[c.id] || '')}"></div>`).join('')}</div>`;
-    if (rigTab === 'positions') body = `<div class="note">把工具裡的位置畫面對應到你的 <b>Position Preset</b>（例如 <b>2.5</b>）。沒填的位置匯出時<b>不會寫位置</b>（燈會維持原本位置）。<br>建議先在控台存好這幾個畫面，再回來填號碼。</div>
-      <div class="mapcols">${Object.entries(POSITIONS).map(([k, ps]) => `<div class="maprow">${posSVG(k, { hang: ps.for === 'hang' || !ps.air, type: 'beam' })}<span>${ps.name}<br><small>${ps.hint}</small></span><input data-map="positions" data-key="${k}" placeholder="例如 2.1" value="${esc(map.positions?.[k] || '')}"></div>`).join('')}</div>`;
+    if (rigTab === 'positions') {
+      const pl = maImp.presets || p.maPresets || venue().presets || [];
+      const src = maImp.presets ? `剛匯入：${esc(maImp.source)}（按「套用」後生效）` : p.maPresets ? `從 show 匯入：${esc(p.maSource || '')}` : venue().presets ? `場館內建（${esc(venue().name)} ${esc(venue().version || '')}）` : '還沒有';
+      body = `<div class="imp"><h5>從 MA3 抓燈位與 Position Preset</h5>
+        <div class="r"><a href="#" data-plugin="1" style="color:var(--acc)">① 下載 MA3 匯出外掛</a> → ② 在 MA3 執行（只讀取，不改 show）→ <button class="btn sm" data-maimp="1">③ 匯入 MA3_CueStudio_Export.txt</button></div>
+        <div class="r"><small>匯入後：每盞燈的實際位置與角度、燈型 Pan/Tilt 幾何（含 Offset）、你 show 裡的 Position Preset 都會套進 3D，光束方向跟 MA3 3D 一樣；Preset 會出現在每組燈的「位置」選單（橘色編號），匯出時直接 At Preset。</small></div>
+        <div class="r">目前 Preset 來源：${src}${pl.length ? `；${pl.length} 個：${pl.map(x => `<b>${esc(x.no)}</b> ${esc(x.name)}`).join('、')}` : ''}</div></div>
+      <div class="note" style="margin-top:10px">內建的位置畫面也可以對應到你的 <b>Position Preset</b>（例如 <b>2.5</b>）：3D 會改用那個 Preset 的實際數值，匯出時寫 At Preset。沒填的位置匯出時<b>不會寫位置</b>（燈會維持原本位置）。</div>
+      <datalist id="maPresetList">${pl.map(x => `<option value="${esc(x.no)}">${esc(x.name)}</option>`).join('')}</datalist>
+      <div class="mapcols">${Object.entries(POSITIONS).map(([k, ps]) => `<div class="maprow">${posSVG(k, { hang: ps.for === 'hang' || !ps.air, type: 'beam' })}<span>${ps.name}<br><small>${ps.hint}</small></span><input data-map="positions" data-key="${k}" list="maPresetList" placeholder="例如 2.1" value="${esc(map.positions?.[k] || '')}"></div>`).join('')}</div>`;
+    }
     if (rigTab === 'effects') body = `<div class="note">（選填）如果你已經有做好的效果 Preset（例如池 23 的 Sin、Swing），可以填在這裡，匯出時就用你的效果、速度依 BPM 換算。<br>空白＝由外掛自動建立效果（Phaser 步驟）。</div>
       <div class="mapcols">${Object.entries(EFFECTS).filter(([, e]) => e.kind).map(([k, ef]) => `<div class="maprow">${fxSVG(k)}<span>${ef.name}<br><small>${ef.hint}</small></span><input data-map="effects" data-key="${k}" placeholder="自動建立" value="${esc(map.effects?.[k] || '')}"></div>`).join('')}</div>`;
     $('#modalBox').innerHTML = `<div class="modal-head"><b>場館、燈具與 MA3 對應</b><button class="btn icon" data-close>✕</button></div>
@@ -628,13 +621,23 @@ function rigModal() {
     });
     if (t.dataset.vf === 'table') pickFile('.csv,.txt,.tsv,text/plain', async f => {
       collect();
-      try { const rows = parseFixtureTable(await f.text()); imp.rig = rigFromTable(rows); imp.tableName = f.name; if (!imp.rig.length) toast('燈位表裡沒有可用的燈具（要有 FID 和 X、Y、Z）', 5000); refit(); }
+      try {
+        const text = await f.text(); imp.maKin = null; imp.presets = null;
+        if (/^FID\t.*\tKin\b/i.test(text.split(/\r?\n/)[0])) {
+          const E = parseMA3Export(text); imp.rig = rigFromTable(E.fixtures);
+          const by = new Map(E.fixtures.map(r => [r.fid, r]));
+          imp.rig.forEach(g => { const statik = ['bar', 'blinder', 'par', 'strobe'].includes(g.type); g.fixtures = g.fixtures.map(fx => { const o = fixtureFromMA(by.get(fx.fid), E.kin); if (statik) delete o.ma; return o; }); });
+          imp.maKin = E.kin; imp.presets = E.presets;
+        } else imp.rig = rigFromTable(parseFixtureTable(text));
+        imp.tableName = f.name; if (!imp.rig.length) toast('燈位表裡沒有可用的燈具（要有 FID 和 X、Y、Z）', 5000); refit();
+      }
       catch (err) { toast('燈位表格式不對：' + err.message, 5000); }
     });
     if (t.dataset.plugin) {
-      e.preventDefault(); const f = patchExportPlugin();
-      if (window.JSZip) { const z = new JSZip(); z.file('CueStudio_ExportPositions.xml', f.xml); z.file('CueStudio_ExportPositions.lua', f.lua); z.file('說明.txt', '1. 把 .xml 和 .lua 放進 gma3_library/datapools/plugins/\n2. MA3 Plugin 池 Import 後執行\n3. 會在同一個 plugins 資料夾產生 MA3_FixturePositions.txt（只讀 Patch，不改 show）\n4. 回到工具「匯入其他場館 → ② 燈位表」選這個檔\n'); download('MA3燈位匯出外掛.zip', await z.generateAsync({ type: 'blob' })); }
-      else { download('CueStudio_ExportPositions.lua', f.lua, 'text/plain'); download('CueStudio_ExportPositions.xml', f.xml, 'text/xml'); }
+      e.preventDefault(); const f = await patchExportPlugin();
+      const howto = '1. 把 CueStudio_Export.xml 和 CueStudio_Export.lua 放進 gma3_library/datapools/plugins/\n2. MA3 指令列：Import Plugin Library "CueStudio_Export.xml" At Plugin 空的號碼，然後按那格執行\n3. 會在同一個 plugins 資料夾產生 MA3_CueStudio_Export.txt（只讀取 Patch 與 Preset，不改 show）\n   內容：每盞燈的位置與角度、燈型 Pan/Tilt 軸幾何、Pan/Tilt Offset、所有 Position Preset 的實際數值\n4. 回到工具：\n   ‧同一個場館要更新 → 「場館、燈具與 MA3 對應」→「位置」分頁 → 從 MA3 匯入\n   ‧新場館 → 「場館」分頁 → 匯入其他場館 → ② 燈位表 選這個檔\n';
+      if (window.JSZip) { const z = new JSZip(); z.file('CueStudio_Export.xml', f.xml); z.file('CueStudio_Export.lua', f.lua); z.file('說明.txt', howto); download('MA3匯出外掛_燈位與Preset.zip', await z.generateAsync({ type: 'blob' })); }
+      else { download('CueStudio_Export.lua', f.lua, 'text/plain'); download('CueStudio_Export.xml', f.xml, 'text/xml'); }
     }
     if (t.dataset.vbuild) {
       collect(); if (!imp.modelFile) return;
@@ -642,15 +645,30 @@ function rigModal() {
       const bb = imp.bbox;
       fr.wallZ = bb ? Math.max(bb.min[2] + 0.1, fr.zBack - 4) : fr.zBack - 0.5; fr.skyY = fr.skyY || 8;
       const v = completeVenue({ id: 'custom', name: imp.name || '匯入的場館', model: null, modelTransform: { zUp: imp.up === 'z', scale: +imp.unit }, frame: fr,
-        rig: imp.rig.length ? clone(imp.rig) : clone(DEFAULT_RIG) }, bb);
+        rig: imp.rig.length ? clone(imp.rig) : clone(DEFAULT_RIG), ...(imp.maKin ? { maKin: imp.maKin, presets: imp.presets || [] } : {}) }, bb);
       await idbPut('venueModel', { blob: imp.modelFile, name: imp.modelName });
       if (p.sections.length) snapshot();
       p.stage = stg; closeModal(); await switchVenue('custom', v);
     }
+    if (t.dataset.maimp) pickFile('.txt,text/plain', async f => {
+      collect();
+      try {
+        const E = parseMA3Export(await f.text());
+        const by = new Map(E.fixtures.map(r => [r.fid, r])); let upd = 0; const inRig = new Set();
+        for (const g of rig) {
+          if (!g.fixtures) continue; const statik = ['bar', 'blinder', 'par', 'strobe'].includes(g.type);
+          g.fixtures = g.fixtures.map(fx => { const r = by.get(fx.fid); if (!r) return fx; inRig.add(fx.fid); upd++; const o = fixtureFromMA(r, E.kin); if (statik) delete o.ma; return o; });
+        }
+        maImp.presets = E.presets; maImp.kin = E.kin; maImp.source = `${f.name}（${E.show?.date || ''}）`;
+        const extra = E.fixtures.filter(r => !inRig.has(r.fid) && r.kin).length;
+        draw(); toast(`已讀到 ${E.presets.length} 個 Position Preset，更新 ${upd} 盞燈的位置與 Pan/Tilt 幾何` + (extra ? `（show 裡另有 ${extra} 盞搖頭燈不在目前燈組）` : '') + '，按「套用」生效', 6000);
+      } catch (err) { toast('讀不到這個檔：' + err.message, 6000); }
+    });
     if (t.dataset.add) { collect(); const n = rig.length + 1; rig.push({ id: 'g' + uid(), name: '新燈組 ' + n, type: 'par', count: 6, mount: 'mid', sel: '' }); draw(); }
     if (t.dataset.del) { collect(); rig.splice(+t.dataset.del, 1); draw(); }
     if (t.dataset.reset) { rig.splice(0, rig.length, ...clone(venue().rig)); draw(); }
-    if (t.dataset.ok) { collect(); snapshot(); p.rig = rig; p.mapping = map; p.stage = stg; const ids = new Set(rig.map(g => g.id)); p.sections.forEach(s => { for (const k of Object.keys(s.look || {})) if (!ids.has(k)) delete s.look[k]; }); stage.setLedWall(stg.ledWall); closeModal(); if (p.sections.length) commit(true); else { S.fixtures = buildFixtures(rig); stage.setFixtures(S.fixtures); } toast('已套用燈具設定'); }
+    if (t.dataset.ok) { collect(); snapshot(); p.rig = rig; p.mapping = map; p.stage = stg;
+      if (maImp.presets) { p.maPresets = maImp.presets; p.maKin = maImp.kin; p.maSource = maImp.source; } const ids = new Set(rig.map(g => g.id)); p.sections.forEach(s => { for (const k of Object.keys(s.look || {})) if (!ids.has(k)) delete s.look[k]; }); stage.setLedWall(stg.ledWall); closeModal(); if (p.sections.length) commit(true); else { S.fixtures = buildFixtures(rig); syncMA(p, S.fixtures); stage.setFixtures(S.fixtures); } renderInspector(); toast('已套用燈具設定'); }
   });
   const collect = () => {
     $('#modalBox').querySelectorAll('[data-i]').forEach(inp => { const g = rig[+inp.dataset.i]; if (!g) return; const k = inp.dataset.k; g[k] = k === 'count' ? (inp.value === '' ? null : +inp.value) : inp.value; if (k === 'sel') delete g.ma; });
@@ -825,6 +843,13 @@ document.addEventListener('keydown', e => {
   progress(null);
   if (p) {
     if (migrate) { p.rig = clone(venue().rig); p.sections.forEach(s => { s.look = {}; ensureLook(s, p.rig); }); suggestAll(p); toast('已改用美河堂 3D 與實際燈具，並重新自動配燈', 5000); }
+    else if (p.venueId !== 'custom' && venue().version && p.venueVer !== venue().version) {
+      // 內建場館更新（例如美河堂 v7）：燈組設定與每段燈光保留，只換成新的實際燈位與 MA3 運動參數
+      const V = new Map(venue().rig.map(g => [g.id, g])); let n = 0;
+      p.rig.forEach(g => { const v = V.get(g.id); if (v?.fixtures && g.fixtures) { g.fixtures = clone(v.fixtures); g.count = v.count; n++; } });
+      if (n) toast(`「${venue().name}」已更新為 ${venue().version}：燈位與 MA3 Pan/Tilt 幾何換成最新，你的燈光設定都保留`, 6000);
+    }
+    p.venueVer = venue().version;
     S.project = p; S.sel = 0; $('#drop').classList.add('hide'); enableUI(); stage.setLedWall(p.stage?.ledWall);
     for (const c of p.led.clips || []) { const rec = await idbGet('clip:' + c.id); if (rec?.blob) led.addClip(c.id, c.name, URL.createObjectURL(rec.blob), c.kind); }
     S.hadAudio = false; const a = await loadAudioBlob(); if (a?.blob) setAudio(a.blob, a.name); else toast('已還原上次的專案；要播放請重新開啟歌曲檔', 4000);

@@ -1,6 +1,7 @@
 // 場館：舞台範圍、房間邊界、觀眾區、鏡頭、內建燈具（3D、規則檢查、位置計算共用）
 // 座標（three.js）：x 往右、y 往上、z 往觀眾（MA3 的 X, Z, -Y）
 import { DEFAULT_RIG } from './library.js';
+import { setKinTypes, setPresets } from './ma3.js';
 
 export const GENERIC_FRAME = { floorY: 0, zFront: 4.2, zBack: -4.5, zCenter: 0.5, halfW: 7, wallZ: -4.7, skyY: 9 };
 
@@ -18,7 +19,11 @@ export const GENERIC = {
 let CUR = GENERIC;
 export const venue = () => CUR;
 export const frame = () => CUR.frame || GENERIC_FRAME;
-export function setVenue(v) { CUR = v || GENERIC; }
+export function setVenue(v) {
+  CUR = v || GENERIC;
+  setKinTypes(CUR.maKin || {});
+  setPresets(CUR.presets || [], (CUR.rig || []).flatMap(g => g.fixtures || []));
+}
 
 const VCACHE = {};
 export async function loadBuiltinVenue(id) {

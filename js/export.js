@@ -1,5 +1,7 @@
 // 匯出：MA3 外掛（XML + Lua，在控台裡建立 Sequence）、Cue 表 CSV
 import { colorById, EFFECTS, FIXTURE_TYPES, POSITIONS } from './library.js';
+import { isMaKey, maKeyNo } from './ma3.js';
+import { posInfo } from './engine.js';
 import { compile, isMover } from './engine.js';
 
 const A = n => `Attribute "${n}"`;
@@ -39,11 +41,11 @@ export function buildMA3(project) {
       cmds.push('ClearSelection', sel, `At ${Math.round(s.dim)}`);
       if (s.dimFade != null) cmds.push(`${A('Dimmer')} At Fade ${s.dimFade}`);
       if (T.mover && s.pos) {
-        const p = project.mapping?.positions?.[s.pos];
+        const p = isMaKey(s.pos) ? maKeyNo(s.pos) : project.mapping?.positions?.[s.pos];
         if (p && /^\d+\.\d+$/.test(p.trim())) {
           cmds.push(`At Preset ${p.trim()}`);
           if (s.posFade != null) cmds.push(`${A('Pan')} At Fade ${s.posFade}`, `${A('Tilt')} At Fade ${s.posFade}`);
-        } else notes.add(`位置「${POSITIONS[s.pos]?.name || s.pos}」沒有對應 MA3 Position Preset，匯出時不會寫位置（請到「燈具與對應」填）`);
+        } else notes.add(`位置「${posInfo(s.pos).name}」沒有對應 MA3 Position Preset，匯出時不會寫位置（請到「燈具與對應」填）`);
       }
       if (T.color) cmds.push(...colorCmds(project, s.color));
       if (T.zoom && s.zoom != null) cmds.push(`${A('Zoom')} At Absolute Percent ${Math.round(s.zoom)}`);

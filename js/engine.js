@@ -1,7 +1,8 @@
 // 燈光狀態引擎：燈具配置 → 段落編成 Cue（含暗中換位、閃一下）→ 任意時間點的每台燈狀態
 // 3D 預覽、硬規則檢查、MA3 匯出都吃同一份 compile() 結果，確保看到的＝匯出的
 import { FIXTURE_TYPES, MOUNTS, POSITIONS, DEFAULT_POS, EFFECTS, COLORS, colorById } from './library.js';
-import { frame, mapGeneric } from './venue.js';
+import { frame, mapGeneric, venue } from './venue.js';
+import { hasMA, maDir, maAim, presetPT, isMaKey, maKeyNo, maFamily, presetsForFids, presetByNo, posMapNo, setKinTypes, setPresets, setPosMap } from './ma3.js';
 
 const norm = v => { const l = Math.hypot(...v) || 1; return v.map(a => a / l); };
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
@@ -14,7 +15,7 @@ export function buildFixtures(rig) {
     const base = { gid: g.id, type: g.type, beam: g.beam, k: g.k };
     if (g.fixtures?.length) {
       const n = g.fixtures.length;
-      g.fixtures.forEach((f, i) => out.push({ ...base, i, n, fid: f.fid, x: f.x, y: f.y, z: f.z, aim: f.aim, hang: g.hang ?? f.y > 3, mount: g.mount }));
+      g.fixtures.forEach((f, i) => out.push({ ...base, i, n, fid: f.fid, x: f.x, y: f.y, z: f.z, aim: f.aim, ma: f.ma, hang: g.hang ?? f.y > 3, mount: g.mount }));
       continue;
     }
     const m = MOUNTS[g.mount] || MOUNTS.back, n = Math.max(1, g.count | 0);
@@ -31,7 +32,12 @@ export function buildFixtures(rig) {
 }
 
 export function isMover(g) { return FIXTURE_TYPES[g.type]?.mover; }
-export function posFamily(key) { return POSITIONS[key]?.air ? 'sky' : 'stage'; }
+export function posFamily(key) { return isMaKey(key) ? maFamily(key) : POSITIONS[key]?.air ? 'sky' : 'stage'; }
+// 位置名稱（內建畫面或 MA3 Preset）
+export function posInfo(key) {
+  if (isMaKey(key)) { const p = presetByNo(maKeyNo(key)); return { name: p ? p.name : 'Preset ' + maKeyNo(key), hint: `MA3 Position Preset ${maKeyNo(key)}（show 裡的實際數值）`, ma: true }; }
+  return POSITIONS[key] || { name: key, hint: '' };
+}
 
 // 不會動的燈具固定方向
 export function fixedDir(fx) {
@@ -45,15 +51,32 @@ export function fixedDir(fx) {
   }
 }
 
+// MA3 實際 Pan/Tilt：MA3 Preset、或已對應到 Preset 的內建位置（燈具要有運動參數）
+export function posPT(key, fx) {
+  if (!key || !hasMA(fx)) return null;
+  const no = isMaKey(key) ? maKeyNo(key) : posMapNo(key);
+  if (no) { const v = presetPT(no, fx); if (v) return v; }
+  return null;
+}
+// 光束方向：有 show 的燈具運動參數就用真的 Pan/Tilt 算（內建位置反解成燈打得到的 Pan/Tilt）
 export function posDir(key, fx, F = frame()) {
+  const pt = posPT(key, fx); if (pt) return maDir(fx, pt.pan, pt.tilt);
   const p = POSITIONS[key] || POSITIONS[fx.hang ? DEFAULT_POS.hang : DEFAULT_POS.floor];
-  return p.dir(fx, F);
+  const d = p.dir(fx, F);
+  if (hasMA(fx)) { const a = maAim(fx, d); if (a) return maDir(fx, a.pan, a.tilt); }
+  return d;
+}
+function basePT(key, fx, d) {
+  if (!hasMA(fx)) return null;
+  return posPT(key, fx) || maAim(fx, d);
 }
 
 export function positionsFor(g) {
-  if (g.posSet === 'air') return Object.entries(POSITIONS).filter(([, p]) => p.air).map(([k]) => k);
+  const fids = (g.fixtures || []).filter(f => f.ma).map(f => f.fid);
+  const ma = fids.length && fids.length === (g.fixtures || []).length ? presetsForFids(fids) : [];
+  if (g.posSet === 'air') return [...ma.filter(k => maFamily(k) === 'sky'), ...Object.entries(POSITIONS).filter(([, p]) => p.air).map(([k]) => k)];
   const hang = groupHang(g);
-  return Object.entries(POSITIONS).filter(([, p]) => p.for === 'any' || (p.for === 'hang' && hang)).map(([k]) => k);
+  return [...ma, ...Object.entries(POSITIONS).filter(([, p]) => p.for === 'any' || (p.for === 'hang' && hang)).map(([k]) => k)];
 }
 
 // ---------- 預設燈光 ----------
@@ -71,7 +94,15 @@ export function ensureLook(sec, rig) {
 
 // ---------- 編成 Cue ----------
 // 回傳 { cues:[{no,t,fade,name,kind,secIdx,st:{gid:{dim,color,color2,pos,zoom,fx,dimFade?,posFade?}}}], beat, warnings:[] }
+// 專案的 MA3 資料（從 show 匯入的燈型參數／Preset 優先，否則用場館內建）
+export function syncMA(project, fixtures) {
+  const v = venue();
+  setKinTypes({ ...(v.maKin || {}), ...(project?.maKin || {}) });
+  setPresets(project?.maPresets || v.presets || [], fixtures || buildFixtures(project?.rig || v.rig || []));
+  setPosMap(project?.mapping?.positions);
+}
 export function compile(project) {
+  syncMA(project);
   const { song, rig, sections } = project;
   const beat = 60 / (song.bpm || 120), bar = beat * (song.meter || 4);
   const movers = new Set(rig.filter(isMover).map(g => g.id));
@@ -203,6 +234,7 @@ function phaseOffset(mode, fx) {
 // 單一 cue 狀態在時間 t 的值（含效果）
 function evalGroupState(s, fx, t, beat, beat0) {
   const out = { dim: s.dim / 100, rgb: hex2rgb(colorById(s.color).hex), dir: s.pos ? posDir(s.pos, fx) : fixedDir(fx), zoom: s.zoom ?? 40, dYaw: 0, dPitch: 0 };
+  if (s.pos) out.pt = basePT(s.pos, fx, out.dir);
   const e = s.fx; if (!e || !EFFECTS[e.type]) return out;
   const P = (e.rate || 4) * beat; const ph = (((t - beat0) / P + phaseOffset(e.phase, fx)) % 1 + 1) % 1;
   const size = (e.size ?? 50) / 100;
@@ -263,11 +295,19 @@ export function stateAt(compiled, fixtures, t, beat0 = 0) {
     const fPos = s.posFade != null ? (s.posFade <= 0 ? 1 : clamp(dt / s.posFade, 0, 1)) : cur.fade <= 0 ? 1 : clamp(dt / cur.fade, 0, 1);
     const fCol = cur.fade <= 0 ? 1 : clamp(dt / cur.fade, 0, 1);
     const ease = f => f * f * (3 - 2 * f);
-    const dirA = rotateDir(A.dir, A.dYaw, A.dPitch), dirB = rotateDir(B.dir, B.dYaw, B.dPitch);
+    const mover = FIXTURE_TYPES[fx.type]?.mover;
+    let dirA, dirB, dir;
+    if (mover && A.pt && B.pt) {
+      // 跟 MA3 一樣：在 Pan/Tilt 數值上淡入、效果疊在 Pan/Tilt 上
+      const pa = A.pt.pan + A.dYaw, ta = A.pt.tilt + A.dPitch, pb = B.pt.pan + B.dYaw, tb = B.pt.tilt + B.dPitch, f = ease(fPos);
+      dirA = maDir(fx, pa, ta); dirB = maDir(fx, pb, tb); dir = f >= 1 ? dirB : maDir(fx, pa + (pb - pa) * f, ta + (tb - ta) * f);
+    } else {
+      dirA = rotateDir(A.dir, A.dYaw, A.dPitch); dirB = rotateDir(B.dir, B.dYaw, B.dPitch); dir = slerpDir(dirA, dirB, ease(fPos));
+    }
     return {
       dim: A.dim + (B.dim - A.dim) * ease(fDim),
       rgb: mix(A.rgb, B.rgb, ease(fCol)),
-      dir: (FIXTURE_TYPES[fx.type]?.mover) ? slerpDir(dirA, dirB, ease(fPos)) : fixedDir(fx),
+      dir: mover ? dir : fixedDir(fx),
       zoom: A.zoom + (B.zoom - A.zoom) * ease(fCol),
       moving: fPos < 1 && A.dim > 0.02 && B.dim > 0.02 && dirA.some((v, i) => Math.abs(v - dirB[i]) > 0.05),
     };

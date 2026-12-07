@@ -220,3 +220,6 @@ code { font: 12px var(--mono); background: #0a0b0f; padding: 1px 5px; border-rad
 .imp { border: 1px dashed var(--line2); border-radius: 9px; padding: 10px 12px; } .imp h5 { margin: 0 0 8px; font-size: 13px; }
 .imp .r { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; font-size: 12.5px; color: var(--dim); }
 .imp .r input[type=number] { width: 84px; }
+.tile { position: relative; }
+.tile.ma { border-color: #4a3a18; }
+.tile .mab { position: absolute; top: 1px; right: 3px; font-size: 9px; color: #ffb020; font-weight: 600; }
