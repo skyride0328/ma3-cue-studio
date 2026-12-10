@@ -1,6 +1,6 @@
 :root {
   --bg: #0b0c10; --panel: #13151b; --panel2: #1a1d25; --line: #262a35; --line2: #333846;
-  --text: #e8e9ee; --dim: #9aa0ad; --faint: #6b7180;
+  --text: #e8e9ee; --dim: #9aa0ad; --faint: #858b9a;
   --acc: #ffb020; --acc2: #ffcf6b; --ok: #3ccf8e; --warn: #ffb020; --err: #ff4d5e; --info: #5aa9ff;
   --r: 10px; --mono: 'JetBrains Mono', ui-monospace, monospace;
 }

@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -192,7 +193,7 @@ export class Stage3D {
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.55, 0.45, 0.55);
     this.composer.addPass(this.bloom); this.composer.addPass(new OutputPass());
     this.fixtures = []; this.meshes = [];
-    this.loader = new GLTFLoader();
+    this.loader = new GLTFLoader(); this.loader.setMeshoptDecoder(MeshoptDecoder); // 場館模型用 meshopt 壓縮（4.5MB→1.5MB）
     new ResizeObserver(() => this.resize()).observe(container); this.resize();
   }
   view(name) {
